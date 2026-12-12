@@ -67,6 +67,9 @@ interface DebrisSlot {
   rx: number;
   ry: number;
   scale: number;
+  aspectX: number;
+  aspectY: number;
+  aspectZ: number;
   life: number;
   maxLife: number;
 }
@@ -210,12 +213,13 @@ export function MegastructureCanvas() {
     scene.add(beamMesh);
     let beamTimer = 0;
 
-    // Zero-GC Pooled Voxel Rubble Debris InstancedMesh
-    const debrisGeo = new THREE.BoxGeometry(0.36, 0.36, 0.36);
+    // Zero-GC Pooled Faceted Concrete Spall & Rebar Splinter Debris InstancedMesh
+    const debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
     const debrisMat = new THREE.MeshStandardMaterial({
       color: 0xd8dee8,
-      roughness: 0.78,
-      metalness: 0.15,
+      roughness: 0.76,
+      metalness: 0.22,
+      flatShading: true,
     });
     const debrisInstanced = new THREE.InstancedMesh(debrisGeo, debrisMat, DEBRIS_POOL_CAPACITY);
     debrisInstanced.frustumCulled = false;
@@ -234,6 +238,9 @@ export function MegastructureCanvas() {
         rx: 0,
         ry: 0,
         scale: 0,
+        aspectX: 1,
+        aspectY: 1,
+        aspectZ: 1,
         life: 0,
         maxLife: 1,
       });
@@ -250,6 +257,7 @@ export function MegastructureCanvas() {
         for (let k = 0; k < perVoxel; k++) {
           const slot = debrisPool[debrisCursor];
           debrisCursor = (debrisCursor + 1) % DEBRIS_POOL_CAPACITY;
+          const isRebarSplinter = k === 0 && Math.random() < 0.35;
           slot.active = true;
           slot.x = cx + (Math.random() - 0.5) * 1.1;
           slot.y = cy + (Math.random() - 0.5) * 1.1;
@@ -259,7 +267,10 @@ export function MegastructureCanvas() {
           slot.vz = (Math.random() - 0.5) * 9.5;
           slot.rx = Math.random() * 6.28;
           slot.ry = Math.random() * 6.28;
-          slot.scale = 0.55 + Math.random() * 0.9;
+          slot.scale = 0.55 + Math.random() * 0.85;
+          slot.aspectX = isRebarSplinter ? 0.32 : 0.75 + Math.random() * 0.6;
+          slot.aspectY = isRebarSplinter ? 0.32 : 0.55 + Math.random() * 0.55;
+          slot.aspectZ = isRebarSplinter ? 2.15 : 0.8 + Math.random() * 0.65;
           slot.maxLife = 0.55 + Math.random() * 0.45;
           slot.life = slot.maxLife;
         }
@@ -1047,7 +1058,7 @@ export function MegastructureCanvas() {
         const s = slot.scale * Math.min(1, (slot.life / slot.maxLife) * 1.4);
         _dummy.position.set(slot.x, slot.y, slot.z);
         _dummy.rotation.set(slot.rx, slot.ry, 0);
-        _dummy.scale.setScalar(s);
+        _dummy.scale.set(s * slot.aspectX, s * slot.aspectY, s * slot.aspectZ);
         _dummy.updateMatrix();
         debrisInstanced.setMatrixAt(i, _dummy.matrix);
       }

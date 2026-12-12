@@ -132,13 +132,111 @@ test('Kinetic Grappling Hook latches onto elevated chasm platform and pulls play
   assert.equal(player.z < startZ - 4.0, true, 'Grapple should propel player across the chasm');
 });
 
-test('Voxel Mesher builds culled-face chunk buffers with baked Ambient Occlusion', () => {
+test('Voxel Mesher builds culled-face chunk buffers with 3D sub-voxel architectural detailing & valid normals', () => {
   const store = new MegastructureStore();
+  const buffersLower = buildChunkMeshData(0, -1, 0, store);
+  const buffersUpper = buildChunkMeshData(0, 0, -1, store);
+  assert.notEqual(buffersLower, null);
+  assert.notEqual(buffersUpper, null);
+
+  for (const buffers of [buffersLower!, buffersUpper!]) {
+    assert.equal(buffers.vertexCount > 0, true);
+    assert.equal(buffers.positions.length, buffers.vertexCount * 3);
+    assert.equal(buffers.normals.length, buffers.vertexCount * 3);
+    assert.equal(buffers.uvs.length, buffers.vertexCount * 2);
+    assert.equal(buffers.colors.length, buffers.vertexCount * 3);
+    assert.equal(buffers.blockMeta.length, buffers.vertexCount * 4);
+    assert.equal(buffers.detailedFaceCount > 0, true, 'Chunk must contain 3D sub-voxel detailed block faces');
+    assert.equal(
+      buffers.vertexCount > buffers.exposedFaceCount * 4,
+      true,
+      '3D sub-voxel coffers, ribs, and bullnoses must add geometric relief beyond flat 4-vert quads',
+    );
+
+    // Every emitted vertex normal (including 45-degree bevel splays & raised prisms) must be unit length
+    for (let v = 0; v < buffers.vertexCount; v++) {
+      const nx = buffers.normals[v * 3];
+      const ny = buffers.normals[v * 3 + 1];
+      const nz = buffers.normals[v * 3 + 2];
+      const nLen = Math.hypot(nx, ny, nz);
+      assert.equal(Math.abs(nLen - 1.0) < 1e-3, true, `Expected unit normal, got length=${nLen}`);
+
+      const bType = buffers.blockMeta[v * 4];
+      const bRole = buffers.blockMeta[v * 4 + 1];
+      const cMask = buffers.blockMeta[v * 4 + 2];
+      const seed = buffers.blockMeta[v * 4 + 3];
+      assert.equal(bType >= 1 && bType <= 6, true);
+      assert.equal(bRole >= 0 && bRole <= 3, true);
+      assert.equal(cMask >= 0 && cMask <= 15, true);
+      assert.equal(seed >= 0 && seed < 1, true);
+    }
+
+    // Every indexed triangle must be in-bounds, non-degenerate, and aligned with its vertex normals (CCW outward winding)
+    assert.equal(buffers.indices.length % 3, 0);
+    for (let i = 0; i < buffers.indices.length; i += 3) {
+      const i0 = buffers.indices[i];
+      const i1 = buffers.indices[i + 1];
+      const i2 = buffers.indices[i + 2];
+      assert.equal(i0 < buffers.vertexCount && i1 < buffers.vertexCount && i2 < buffers.vertexCount, true);
+
+      const ax = buffers.positions[i1 * 3] - buffers.positions[i0 * 3];
+      const ay = buffers.positions[i1 * 3 + 1] - buffers.positions[i0 * 3 + 1];
+      const az = buffers.positions[i1 * 3 + 2] - buffers.positions[i0 * 3 + 2];
+      const bx = buffers.positions[i2 * 3] - buffers.positions[i0 * 3];
+      const by = buffers.positions[i2 * 3 + 1] - buffers.positions[i0 * 3 + 1];
+      const bz = buffers.positions[i2 * 3 + 2] - buffers.positions[i0 * 3 + 2];
+
+      const cx = ay * bz - az * by;
+      const cy = az * bx - ax * bz;
+      const cz = ax * by - ay * bx;
+      const area2 = Math.hypot(cx, cy, cz);
+      assert.equal(area2 > 1e-6, true, 'Emitted architectural sub-triangle must have non-zero area');
+
+      const dotOutward =
+        cx * buffers.normals[i0 * 3] +
+        cy * buffers.normals[i0 * 3 + 1] +
+        cz * buffers.normals[i0 * 3 + 2];
+      assert.equal(dotOutward > 0, true, 'Triangle winding must match outward vertex normal (CCW)');
+    }
+  }
+
+  // Verify Kilometer Zero atrium chunk includes all 4 distinct sub-part material roles (concrete, bevel/recess, steel plate, conduit pipe)
+  const rolesPresent = new Set<number>();
+  let hasConvexCornerMask = false;
+  for (const buffers of [buffersLower!, buffersUpper!]) {
+    for (let v = 0; v < buffers.vertexCount; v++) {
+      rolesPresent.add(buffers.blockMeta[v * 4 + 1]);
+      if (buffers.blockMeta[v * 4 + 2] > 0) hasConvexCornerMask = true;
+    }
+  }
+  assert.equal(rolesPresent.has(0), true, 'Should include primary concrete structural frames');
+  assert.equal(rolesPresent.has(1), true, 'Should include splayed bevels and recessed coffers');
+  assert.equal(rolesPresent.has(2), true, 'Should include brushed steel bullnoses/curbs/spines');
+  assert.equal(rolesPresent.has(3), true, 'Should include 3D armored conduit pipes');
+  assert.equal(hasConvexCornerMask, true, 'Exposed ledges must set convex 90-degree corner masks');
+});
+
+test('Laser-cut scorched blocks emit 3D blast craters with exposed severed steel rebar geometry', () => {
+  const store = new MegastructureStore();
+  // Carve into the viaduct floor slab so adjacent surviving blocks become VoxelType.SCORCHED_CUT
+  const cut = executeVoxelCut(0, 1.5, 4, 0, -1, 0, CutterModeId.PRECISION, store);
+  assert.equal(cut.hit, true);
+
   const buffers = buildChunkMeshData(0, -1, 0, store);
   assert.notEqual(buffers, null);
-  assert.equal(buffers!.vertexCount > 0, true);
-  assert.equal(buffers!.positions.length, buffers!.vertexCount * 3);
-  assert.equal(buffers!.colors.length, buffers!.vertexCount * 3);
+
+  let scorchedRebarVerts = 0;
+  let scorchedRecessVerts = 0;
+  for (let v = 0; v < buffers!.vertexCount; v++) {
+    const bType = buffers!.blockMeta[v * 4];
+    const bRole = buffers!.blockMeta[v * 4 + 1];
+    if (bType === VoxelType.SCORCHED_CUT) {
+      if (bRole === 3) scorchedRebarVerts++;
+      if (bRole === 1) scorchedRecessVerts++;
+    }
+  }
+  assert.equal(scorchedRecessVerts > 0, true, 'Scorched cut faces must emit recessed 3D spall crater walls');
+  assert.equal(scorchedRebarVerts > 0, true, 'Scorched cut faces must emit 3D crossed steel rebar rods');
 });
 
 test('MouseLookController rejects post-lock cursor warp and Chromium re-centering spikes', () => {

@@ -159,5 +159,5 @@ export const VOXEL_MATERIAL_TONE: Record<VoxelType, number> = {
   [VoxelType.MONOLITH_PILLAR]: 0.52,
   [VoxelType.STAIR_STEP]: 0.86,
   [VoxelType.CONDUIT_RIB]: 0.42,
-  [VoxelType.SCORCHED_CUT]: 0.94,
+  [VoxelType.SCORCHED_CUT]: 0.52,
 };
