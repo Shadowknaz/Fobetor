@@ -1,0 +1,6 @@
+{
+  "name": "STRATUM // Infinite Megastructure Explorer",
+  "description": "First-person retro-futurist megabrutalist voxel exploration experience with infinite vertical and horizontal procedural architecture, real-time voxel cutting, grappling hook traversal, and monochrome CRT aesthetics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
