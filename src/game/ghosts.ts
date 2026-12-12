@@ -27,6 +27,7 @@ export interface GhostEntity {
   vz: number;
   hp: number;
   maxHp: number;
+  ghostHp: number; // Delayed trailing damage chunk for world-space HP bar
   assignedSector: number; // 0 .. SURROUND_SECTORS - 1 for 360-degree encirclement
   strafeSign: 1 | -1;
   hoverPhase: number;
@@ -38,6 +39,8 @@ export interface GhostEntity {
   chargeDirZ: number;
   dealtDamageThisAttack: boolean;
   hitFlashTimer: number;
+  hitRecoilPunch: number; // 0..1 squash-and-stretch flinch intensity
+  staggerRoll: number; // Rotational flinch tilt (radians)
   dying: boolean;
   deathTimer: number;
   stuckTimer: number;
@@ -77,6 +80,7 @@ export interface SurvivorCombatState {
   hurtInvulnTimer: number;
   hurtFlashAlpha: number;
   hitMarkerTimer: number;
+  hitMarkerKind: 'none' | 'hit' | 'crit' | 'kill';
   defeatDelayTimer: number; // Brief 0.45s beat when HP hits 0 before gameover modal
   isDefeated: boolean;
   survivalTimeSec: number;
@@ -115,7 +119,10 @@ export interface CombatStepEvents {
 export interface CutterCombatResult {
   readonly hitCount: number;
   readonly killCount: number;
+  readonly critCount: number;
+  readonly vaporizedOrbs: number;
   readonly hitPositions: ReadonlyArray<readonly [number, number, number]>;
+  readonly killPositions: ReadonlyArray<readonly [number, number, number]>;
 }
 
 /** Fast deterministic LCG PRNG so spawns & tests are 100% reproducible */
@@ -132,6 +139,7 @@ export function createInitialSurvivorState(seed = 733109): SurvivorCombatState {
     hurtInvulnTimer: 0,
     hurtFlashAlpha: 0,
     hitMarkerTimer: 0,
+    hitMarkerKind: 'none',
     defeatDelayTimer: 0,
     isDefeated: false,
     survivalTimeSec: 0,
@@ -303,6 +311,7 @@ export function spawnGhost(
     vz: 0,
     hp: scaledMaxHp,
     maxHp: scaledMaxHp,
+    ghostHp: scaledMaxHp,
     assignedSector: spawnLoc.sector,
     strafeSign: nextRandom(state) < 0.5 ? 1 : -1,
     hoverPhase: nextRandom(state) * Math.PI * 2,
@@ -314,6 +323,8 @@ export function spawnGhost(
     chargeDirZ: -1,
     dealtDamageThisAttack: false,
     hitFlashTimer: 0,
+    hitRecoilPunch: 0,
+    staggerRoll: 0,
     dying: false,
     deathTimer: 0,
     stuckTimer: 0,
@@ -537,30 +548,48 @@ export function applyCutterShotToGhosts(
 
   const damagedIds = new Set<number>();
   const hitPositions: Array<[number, number, number]> = [];
+  const killPositions: Array<[number, number, number]> = [];
   let killCount = 0;
+  let critCount = 0;
 
   const applyDamage = (
     g: GhostEntity,
-    dmg: number,
+    baseDmg: number,
     kbX: number,
     kbY: number,
     kbZ: number,
   ) => {
     if (damagedIds.has(g.id) || g.dying) return;
     damagedIds.add(g.id);
-    g.hp -= dmg;
-    g.hitFlashTimer = 0.14;
-    g.vx += kbX;
-    g.vy += kbY;
-    g.vz += kbZ;
-    // Heavy hits interrupt windup telegraphs!
-    if (g.attackPhase === GhostAttackPhase.WINDUP && dmg >= 45) {
+
+    // Counter-Interrupt Critical Hit when sniping a ghost during its WINDUP telegraph!
+    const isTelegraphCounter = g.attackPhase === GhostAttackPhase.WINDUP;
+    const finalDmg = isTelegraphCounter ? Math.round(baseDmg * 1.35) : baseDmg;
+    if (isTelegraphCounter) {
+      critCount++;
       g.attackPhase = GhostAttackPhase.RECOVERY;
-      g.attackTimer = 0.45;
+      g.attackTimer = 0.52;
     }
+
+    g.hp -= finalDmg;
+    g.hitFlashTimer = isTelegraphCounter ? 0.19 : 0.14;
+    const punchWeight = Math.min(1.0, finalDmg / Math.max(35, g.maxHp * 0.55));
+    g.hitRecoilPunch = Math.min(1.0, Math.max(g.hitRecoilPunch, 0.55 + punchWeight * 0.45));
+    g.staggerRoll = (g.id % 2 === 0 ? 1 : -1) * (0.22 + punchWeight * 0.24) * g.strafeSign;
+
+    const kbMult = isTelegraphCounter ? 1.35 : 1.0;
+    g.vx += kbX * kbMult;
+    g.vy += kbY * kbMult;
+    g.vz += kbZ * kbMult;
+
     hitPositions.push([g.x, g.y, g.z]);
     if (g.hp <= 0) {
       killCount++;
+      killPositions.push([g.x, g.y, g.z]);
+      // Launch banished ghost dramatically along impact trajectory during KO shatter!
+      g.vx += kbX * 0.45;
+      g.vy += 2.4;
+      g.vz += kbZ * 0.45;
       killGhostAndDropSoul(state, g);
     }
   };
@@ -634,22 +663,29 @@ export function applyCutterShotToGhosts(
   }
 
   // Also allow player shots to vaporize incoming Archon spectral orbs!
+  let vaporizedOrbs = 0;
   for (let p = state.projectiles.length - 1; p >= 0; p--) {
     const orb = state.projectiles[p];
     const seg = closestPointOnSegment(orb.x, orb.y, orb.z, ox, oy, oz, endX, endY, endZ);
     if (seg.distSq <= (mode.combatHitRadius + orb.radius + 0.35) ** 2) {
+      hitPositions.push([orb.x, orb.y, orb.z]);
       state.projectiles.splice(p, 1);
+      vaporizedOrbs++;
     }
   }
 
   if (hitPositions.length > 0) {
-    state.hitMarkerTimer = 0.13;
+    state.hitMarkerTimer = killCount > 0 ? 0.22 : critCount > 0 ? 0.18 : 0.14;
+    state.hitMarkerKind = killCount > 0 ? 'kill' : critCount > 0 ? 'crit' : 'hit';
   }
 
   return {
     hitCount: hitPositions.length,
     killCount,
+    critCount,
+    vaporizedOrbs,
     hitPositions,
+    killPositions,
   };
 }
 
@@ -735,6 +771,9 @@ export function stepSurvivorSimulation(
   state.hurtInvulnTimer = Math.max(0, state.hurtInvulnTimer - dt);
   state.hurtFlashAlpha = Math.max(0, state.hurtFlashAlpha - dt * 2.8);
   state.hitMarkerTimer = Math.max(0, state.hitMarkerTimer - dt);
+  if (state.hitMarkerTimer <= 0) {
+    state.hitMarkerKind = 'none';
+  }
   state.autoWardFlashTimer = Math.max(0, state.autoWardFlashTimer - dt);
 
   if (state.playerGhostHp > state.playerHp) {
@@ -884,6 +923,15 @@ export function stepSurvivorSimulation(
     }
 
     g.hitFlashTimer = Math.max(0, g.hitFlashTimer - dt);
+    g.hitRecoilPunch = Math.max(0, g.hitRecoilPunch - dt * 6.5);
+    g.staggerRoll *= Math.exp(-14 * dt);
+    if (g.ghostHp > g.hp) {
+      if (g.hitFlashTimer <= 0.04) {
+        g.ghostHp = Math.max(g.hp, g.ghostHp - g.maxHp * 1.45 * dt);
+      }
+    } else {
+      g.ghostHp = g.hp;
+    }
     g.attackCooldown = Math.max(0, g.attackCooldown - dt);
     g.hoverPhase += dt * 2.4;
 

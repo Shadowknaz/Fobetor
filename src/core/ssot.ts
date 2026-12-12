@@ -70,6 +70,9 @@ export interface HudSnapshot {
   readonly playerGhostHp: number; // Trailing rally/damage ghost bar value
   readonly hurtFlashAlpha: number; // 0..1 brief damage vignette cue
   readonly hitMarkerActive: boolean; // Crosshair hit confirm
+  readonly hitMarkerKind: 'none' | 'hit' | 'crit' | 'kill';
+  readonly weaponChargeRatio: number; // 0..1 live capacitor readiness
+  readonly weaponRecoilBloom: number; // 0..1 dynamic crosshair recoil expansion
   readonly wave: number;
   readonly survivalTimeSec: number;
   readonly ghostsBanished: number;
@@ -169,6 +172,9 @@ const INITIAL_SNAPSHOT: HudSnapshot = {
   playerGhostHp: PLAYER_CONFIG.INITIAL_MAX_HP,
   hurtFlashAlpha: 0,
   hitMarkerActive: false,
+  hitMarkerKind: 'none',
+  weaponChargeRatio: 1,
+  weaponRecoilBloom: 0,
   wave: 1,
   survivalTimeSec: 0,
   ghostsBanished: 0,

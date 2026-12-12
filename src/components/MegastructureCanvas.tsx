@@ -5,6 +5,8 @@ import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
 import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
 import {audioEngine} from '../audio/drone';
 import {
+  CRT_PALETTES,
+  CrtPaletteId,
   CUTTER_MODES,
   CutterModeId,
   GamePhase,
@@ -31,6 +33,11 @@ import {
 } from '../physics/kinematics';
 import {MouseLookController, requestRawPointerLock} from '../physics/mouseLook';
 import {executeVoxelCut, raycastVoxels} from '../physics/voxelOps';
+import {
+  createInitialWeaponKinematics,
+  stepWeaponKinematics,
+  triggerWeaponFireImpulse,
+} from '../physics/weaponKinematics';
 import {createMonochromeCrtPass, updateCrtPassPalette} from '../render/crtPass';
 import {
   applyPaletteToMaterialUniforms,
@@ -56,12 +63,16 @@ import {buildChunkMeshData, createThreeGeometryFromBuffers} from '../world/meshe
 // Module-scoped scratch math objects (Zero GC inside render loop)
 const _vecA = new THREE.Vector3();
 const _vecB = new THREE.Vector3();
+const _vecDir = new THREE.Vector3();
 const _vecMid = new THREE.Vector3();
 const _upAxis = new THREE.Vector3(0, 1, 0);
+const _fwdAxis = new THREE.Vector3(0, 0, 1);
 const _quat = new THREE.Quaternion();
 const _dummy = new THREE.Object3D();
 
 const DEBRIS_POOL_CAPACITY = 160;
+const SPARK_POOL_CAPACITY = 180;
+const SHOCK_RING_POOL_CAPACITY = 12;
 const DUST_COUNT = 320;
 
 interface DebrisSlot {
@@ -78,6 +89,33 @@ interface DebrisSlot {
   aspectX: number;
   aspectY: number;
   aspectZ: number;
+  life: number;
+  maxLife: number;
+}
+
+interface SparkSlot {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  length: number;
+  thickness: number;
+  drag: number;
+  gravity: number;
+  life: number;
+  maxLife: number;
+}
+
+interface ShockRingSlot {
+  active: boolean;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  startRadius: number;
+  endRadius: number;
+  billboardToCamera: boolean;
   life: number;
   maxLife: number;
 }
@@ -170,16 +208,20 @@ export function MegastructureCanvas() {
     abyssRimLight.position.set(-18, -45, -25);
     scene.add(abyssRimLight);
 
-    // First-person explorer headlamp
-    const headlamp = new THREE.PointLight(0xeef3fa, 18.0, 42.0, 1.45);
+    // Forward-projected explorer headlamp SpotLight (illuminates chasm/corridor ahead with zero near-field viewmodel blowout)
+    const headlamp = new THREE.SpotLight(0xeef3fa, 22.0, 46.0, Math.PI * 0.34, 0.65, 1.35);
+    headlamp.position.set(0, 0.14, -1.05);
+    headlamp.target.position.set(0, 0.04, -12.0);
     camera.add(headlamp);
-
-    // First-person 8-part brutalist Viewmodel Rig attached to camera
-    const viewmodel = createViewmodelEmitter();
-    camera.add(viewmodel.root);
+    camera.add(headlamp.target);
 
     // Shared Voxel Concrete Material & Shader Uniforms
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
+
+    // First-person Articulated Brutalist G.B.E. Viewmodel Rig attached to camera
+    const viewmodel = createViewmodelEmitter(maxAniso);
+    camera.add(viewmodel.root);
+
     const {
       material: voxelMaterial,
       uniforms: voxelUniforms,
@@ -211,19 +253,179 @@ export function MegastructureCanvas() {
     tetherMesh.frustumCulled = false;
     scene.add(tetherMesh);
 
-    // 3D Voxel Cutter Gravitational Beam Flash Cylinder
-    const beamGeo = new THREE.CylinderGeometry(0.09, 0.14, 1.0, 8, 1, true);
+    // Dual-Layer 3D Voxel Cutter Gravitational Beam (Tight Muzzle Needle -> Flaring Singularity Core & Smooth 20-Seg Plasma Sheath)
+    const beamGeo = new THREE.CylinderGeometry(0.044, 0.016, 1.0, 12, 1, true);
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
       opacity: 0,
+      blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const beamMesh = new THREE.Mesh(beamGeo, beamMat);
     beamMesh.visible = false;
     beamMesh.frustumCulled = false;
     scene.add(beamMesh);
+
+    const beamSheathGeo = new THREE.CylinderGeometry(0.115, 0.024, 1.0, 20, 1, true);
+    const beamSheathMat = new THREE.MeshBasicMaterial({
+      color: 0xdce8fa,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const beamSheathMesh = new THREE.Mesh(beamSheathGeo, beamSheathMat);
+    beamSheathMesh.visible = false;
+    beamSheathMesh.frustumCulled = false;
+    scene.add(beamSheathMesh);
+
     let beamTimer = 0;
+    let beamMaxDuration = 0.12;
+    let beamBaseRadius = 1.0;
+    let beamLengthCached = 1.0;
+
+    // Dynamic High-Intensity Combat Discharge & Impact PointLight (Zero extra shadow map cost)
+    const combatFlashLight = new THREE.PointLight(0xf5f9ff, 0, 26.0, 1.6);
+    scene.add(combatFlashLight);
+    let flashLightTimer = 0;
+    let flashLightMaxIntensity = 36;
+
+    // Zero-GC Pooled 3D Expanding Impact & AoE Banishment Shockwave Rings (Razor-sharp 40-seg supersonic rim)
+    const shockRingGeo = new THREE.RingGeometry(0.88, 1.0, 40);
+    const shockRingPool: ShockRingSlot[] = [];
+    for (let i = 0; i < SHOCK_RING_POOL_CAPACITY; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xf4f8ff,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(shockRingGeo, mat);
+      mesh.visible = false;
+      mesh.frustumCulled = false;
+      scene.add(mesh);
+      shockRingPool.push({
+        active: false,
+        mesh,
+        mat,
+        startRadius: 0.25,
+        endRadius: 2.0,
+        billboardToCamera: true,
+        life: 0,
+        maxLife: 0.2,
+      });
+    }
+    let shockRingCursor = 0;
+
+    function spawnShockRing(
+      wx: number,
+      wy: number,
+      wz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      startRadius: number,
+      endRadius: number,
+      duration: number,
+      billboardToCamera: boolean,
+    ): void {
+      const slot = shockRingPool[shockRingCursor];
+      shockRingCursor = (shockRingCursor + 1) % SHOCK_RING_POOL_CAPACITY;
+      slot.active = true;
+      slot.startRadius = startRadius;
+      slot.endRadius = endRadius;
+      slot.billboardToCamera = billboardToCamera;
+      slot.maxLife = duration;
+      slot.life = duration;
+      slot.mesh.position.set(wx, wy, wz);
+      if (!billboardToCamera) {
+        _vecDir.set(nx, ny, nz).normalize();
+        _quat.setFromUnitVectors(_fwdAxis, _vecDir);
+        slot.mesh.quaternion.copy(_quat);
+      }
+      slot.mesh.scale.setScalar(startRadius);
+      slot.mat.opacity = 0.95;
+      slot.mesh.visible = true;
+    }
+
+    // Zero-GC Pooled Velocity-Aligned Directional Spark & Ectoplasm Streak InstancedMesh
+    const sparkGeo = new THREE.BoxGeometry(0.042, 0.042, 0.48);
+    const sparkMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.96,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const sparkInstanced = new THREE.InstancedMesh(sparkGeo, sparkMat, SPARK_POOL_CAPACITY);
+    sparkInstanced.frustumCulled = false;
+    const sparkPool: SparkSlot[] = [];
+    _dummy.scale.set(0, 0, 0);
+    _dummy.updateMatrix();
+    for (let i = 0; i < SPARK_POOL_CAPACITY; i++) {
+      sparkPool.push({
+        active: false,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        length: 1,
+        thickness: 1,
+        drag: 3.5,
+        gravity: 9.0,
+        life: 0,
+        maxLife: 0.3,
+      });
+      sparkInstanced.setMatrixAt(i, _dummy.matrix);
+    }
+    sparkInstanced.instanceMatrix.needsUpdate = true;
+    scene.add(sparkInstanced);
+    let sparkCursor = 0;
+
+    function spawnDirectionalSparks(
+      wx: number,
+      wy: number,
+      wz: number,
+      dirX: number,
+      dirY: number,
+      dirZ: number,
+      count: number,
+      speedMin: number,
+      speedMax: number,
+      spread: number,
+      streakScale = 1.0,
+      lowGravity = false,
+    ): void {
+      for (let i = 0; i < count; i++) {
+        const slot = sparkPool[sparkCursor];
+        sparkCursor = (sparkCursor + 1) % SPARK_POOL_CAPACITY;
+        const spd = speedMin + Math.random() * (speedMax - speedMin);
+        const jx = dirX + (Math.random() - 0.5) * spread * 2;
+        const jy = dirY + (Math.random() - 0.5) * spread * 2;
+        const jz = dirZ + (Math.random() - 0.5) * spread * 2;
+        const jLen = Math.hypot(jx, jy, jz) || 1;
+
+        slot.active = true;
+        slot.x = wx + (Math.random() - 0.5) * 0.32;
+        slot.y = wy + (Math.random() - 0.5) * 0.32;
+        slot.z = wz + (Math.random() - 0.5) * 0.32;
+        slot.vx = (jx / jLen) * spd;
+        slot.vy = (jy / jLen) * spd + (lowGravity ? 1.2 : 2.2);
+        slot.vz = (jz / jLen) * spd;
+        slot.length = (0.75 + Math.random() * 1.15) * streakScale;
+        slot.thickness = (0.7 + Math.random() * 0.7) * Math.min(1.45, streakScale);
+        slot.drag = lowGravity ? 4.2 : 2.6;
+        slot.gravity = lowGravity ? 3.5 : 18.0;
+        slot.maxLife = (0.18 + Math.random() * 0.24) * Math.min(1.35, streakScale);
+        slot.life = slot.maxLife;
+      }
+    }
 
     // Zero-GC Pooled Faceted Concrete Spall & Rebar Splinter Debris InstancedMesh
     const debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
@@ -262,28 +464,33 @@ export function MegastructureCanvas() {
     scene.add(debrisInstanced);
     let debrisCursor = 0;
 
-    function spawnVoxelDebris(centers: ReadonlyArray<readonly [number, number, number]>): void {
+    function spawnVoxelDebris(
+      centers: ReadonlyArray<readonly [number, number, number]>,
+      biasVx = 0,
+      biasVy = 0,
+      biasVz = 0,
+    ): void {
       for (let c = 0; c < centers.length; c++) {
         const [cx, cy, cz] = centers[c];
-        const perVoxel = centers.length > 10 ? 2 : 4;
+        const perVoxel = centers.length > 10 ? 2 : 5;
         for (let k = 0; k < perVoxel; k++) {
           const slot = debrisPool[debrisCursor];
           debrisCursor = (debrisCursor + 1) % DEBRIS_POOL_CAPACITY;
-          const isRebarSplinter = k === 0 && Math.random() < 0.35;
+          const isRebarSplinter = k === 0 && Math.random() < 0.42;
           slot.active = true;
           slot.x = cx + (Math.random() - 0.5) * 1.1;
           slot.y = cy + (Math.random() - 0.5) * 1.1;
           slot.z = cz + (Math.random() - 0.5) * 1.1;
-          slot.vx = (Math.random() - 0.5) * 9.5;
-          slot.vy = 2.5 + Math.random() * 6.5;
-          slot.vz = (Math.random() - 0.5) * 9.5;
+          slot.vx = (Math.random() - 0.5) * 11.5 + biasVx;
+          slot.vy = 2.8 + Math.random() * 7.2 + biasVy;
+          slot.vz = (Math.random() - 0.5) * 11.5 + biasVz;
           slot.rx = Math.random() * 6.28;
           slot.ry = Math.random() * 6.28;
-          slot.scale = 0.55 + Math.random() * 0.85;
-          slot.aspectX = isRebarSplinter ? 0.32 : 0.75 + Math.random() * 0.6;
-          slot.aspectY = isRebarSplinter ? 0.32 : 0.55 + Math.random() * 0.55;
-          slot.aspectZ = isRebarSplinter ? 2.15 : 0.8 + Math.random() * 0.65;
-          slot.maxLife = 0.55 + Math.random() * 0.45;
+          slot.scale = 0.58 + Math.random() * 0.9;
+          slot.aspectX = isRebarSplinter ? 0.3 : 0.75 + Math.random() * 0.6;
+          slot.aspectY = isRebarSplinter ? 0.3 : 0.55 + Math.random() * 0.55;
+          slot.aspectZ = isRebarSplinter ? 2.35 : 0.8 + Math.random() * 0.65;
+          slot.maxLife = 0.58 + Math.random() * 0.48;
           slot.life = slot.maxLife;
         }
       }
@@ -500,6 +707,7 @@ export function MegastructureCanvas() {
       minAlt = Math.round(player.y);
       maxAlt = Math.round(player.y);
       mouseLook.resetAngles(player.yaw, player.pitch);
+      Object.assign(weaponKin, createInitialWeaponKinematics());
       updateChunkStreaming(player.x, player.y, player.z, true);
       megastructureStore.updateHud({
         playerHp: survivor.playerHp,
@@ -507,6 +715,9 @@ export function MegastructureCanvas() {
         playerGhostHp: survivor.playerGhostHp,
         hurtFlashAlpha: 0,
         hitMarkerActive: false,
+        hitMarkerKind: 'none',
+        weaponChargeRatio: 1,
+        weaponRecoilBloom: 0,
         wave: 1,
         survivalTimeSec: 0,
         ghostsBanished: 0,
@@ -521,11 +732,14 @@ export function MegastructureCanvas() {
     // UNIFIED INPUT HUB (Keyboard + Raw PointerLock + Stabilized Drag Fallback)
     // =========================================================================
     const keysHeld = new Set<string>();
+    const weaponKin = createInitialWeaponKinematics();
     let primaryMouseHeld = false;
     let jumpJustPressed = false;
-    let cutterRecoil = 0;
+    let shotCounter = 0;
+    let currentShotCooldownMax = CUTTER_MODES[CutterModeId.PRECISION].cooldownSec;
     let hitstopTimer = 0;
     let cameraShakeTrauma = 0;
+    let crtImpactPulse = 0;
 
     function clearInputs(): void {
       keysHeld.clear();
@@ -548,7 +762,8 @@ export function MegastructureCanvas() {
       const modeSpec = CUTTER_MODES[snap.cutterMode];
       // Survivor levels slightly accelerate fire cadence
       const cadenceBoost = Math.max(0.68, 1 - (survivor.survivorLevel - 1) * 0.04);
-      player.cutterCooldown = modeSpec.cooldownSec * cadenceBoost;
+      currentShotCooldownMax = modeSpec.cooldownSec * cadenceBoost;
+      player.cutterCooldown = currentShotCooldownMax;
 
       const [ex, ey, ez] = getPlayerEyePosition(player);
       const [dx, dy, dz] = getAimDirection(player.yaw, player.pitch);
@@ -612,47 +827,235 @@ export function MegastructureCanvas() {
         snap.cutterMode,
       );
 
-      // Visual & physical feedback (recoil, beam flash, pooled rubble/ectoplasm burst, hitstop)
-      cutterRecoil = snap.cutterMode === CutterModeId.PRECISION ? 0.08 : 0.14;
-      audioEngine.playCutterPulse(snap.cutterMode !== CutterModeId.PRECISION);
+      // 1. Trigger 2nd-Order Spring Weapon Recoil, Breech Bolt Blowback & Multi-Layered Audio!
+      shotCounter++;
+      triggerWeaponFireImpulse(weaponKin, snap.cutterMode, shotCounter);
+      audioEngine.playCutterPulse(snap.cutterMode);
 
+      const baseShotTrauma =
+        snap.cutterMode === CutterModeId.LANCE
+          ? 0.28
+          : snap.cutterMode === CutterModeId.BREACH
+            ? 0.22
+            : 0.08;
+      cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + baseShotTrauma);
+      crtImpactPulse = Math.min(
+        1.0,
+        Math.max(crtImpactPulse, snap.cutterMode === CutterModeId.PRECISION ? 0.22 : 0.55),
+      );
+
+      // Ensure camera & viewmodel world matrices are current before sampling exact muzzle crown
+      camera.updateMatrixWorld(true);
+      viewmodel.muzzleAnchor.getWorldPosition(_vecA);
+
+      // Muzzle blast sparks spraying forward from accelerator rails
+      spawnDirectionalSparks(
+        _vecA.x,
+        _vecA.y,
+        _vecA.z,
+        dx,
+        dy,
+        dz,
+        snap.cutterMode === CutterModeId.PRECISION ? 5 : 10,
+        9.0,
+        19.0,
+        0.26,
+        0.7,
+        true,
+      );
+
+      // 2. Ghost Combat Impact Feedback (Directional Sparks, Shockwave Rings, Hitstop & Instant HUD Confirm)
       if (combatRes.hitCount > 0) {
-        audioEngine.playGhostHit(combatRes.killCount > 0);
-        spawnVoxelDebris(combatRes.hitPositions);
+        audioEngine.playGhostHit(combatRes.killCount > 0, combatRes.critCount > 0);
+
+        for (let h = 0; h < combatRes.hitPositions.length; h++) {
+          const [hx, hy, hz] = combatRes.hitPositions[h];
+          // High-velocity ectoplasm & phosphor sparks blasted along beam vector through ghost
+          spawnDirectionalSparks(
+            hx,
+            hy,
+            hz,
+            dx,
+            dy,
+            dz,
+            combatRes.killCount > 0 ? 18 : 11,
+            8.0,
+            22.0,
+            0.78,
+            combatRes.killCount > 0 ? 1.35 : 1.0,
+            true,
+          );
+          spawnShockRing(
+            hx,
+            hy,
+            hz,
+            -dx,
+            -dy,
+            -dz,
+            0.28,
+            snap.cutterMode === CutterModeId.BREACH ? 2.45 : 1.45,
+            snap.cutterMode === CutterModeId.BREACH ? 0.22 : 0.15,
+            true,
+          );
+        }
+
+        // Extra violent radial shatter burst & faceted fragments on lethal banishments!
+        if (combatRes.killPositions.length > 0) {
+          spawnVoxelDebris(combatRes.killPositions, dx * 4.5, 2.0, dz * 4.5);
+          for (let k = 0; k < combatRes.killPositions.length; k++) {
+            const [kx, ky, kz] = combatRes.killPositions[k];
+            spawnShockRing(kx, ky, kz, 0, 0, 1, 0.35, 2.6, 0.24, true);
+          }
+        }
+
         cameraShakeTrauma = Math.min(
           1.0,
-          cameraShakeTrauma + (combatRes.killCount > 0 ? 0.34 : 0.16),
+          cameraShakeTrauma +
+            (combatRes.killCount > 1
+              ? 0.48
+              : combatRes.killCount > 0
+                ? 0.36
+                : combatRes.critCount > 0
+                  ? 0.25
+                  : 0.16),
         );
-        if (combatRes.killCount > 0) {
-          hitstopTimer = Math.max(hitstopTimer, 0.028);
+        crtImpactPulse = Math.min(
+          1.0,
+          crtImpactPulse + (combatRes.killCount > 0 ? 0.55 : 0.28),
+        );
+
+        // Weight-scaled tactile simulation hitstop (renders muzzle flash, sparks & shake crisp while freezing physics)
+        if (combatRes.killCount >= 2) {
+          hitstopTimer = Math.max(hitstopTimer, 0.055);
+        } else if (combatRes.killCount === 1) {
+          hitstopTimer = Math.max(hitstopTimer, 0.04);
+        } else if (combatRes.critCount > 0 || snap.cutterMode !== CutterModeId.PRECISION) {
+          hitstopTimer = Math.max(hitstopTimer, 0.022);
         }
       }
 
-      // Position 3D beam flash from emitter muzzle to impact/end point
-      viewmodel.muzzleCore.getWorldPosition(_vecA);
+      // Immediate 0ms-latency HUD Crosshair Recoil Bloom & Hit/Crit/Kill Marker Sync!
+      megastructureStore.updateHud({
+        hitMarkerActive: survivor.hitMarkerTimer > 0,
+        hitMarkerKind: survivor.hitMarkerKind,
+        weaponChargeRatio: 0,
+        weaponRecoilBloom:
+          snap.cutterMode === CutterModeId.LANCE
+            ? 1.0
+            : snap.cutterMode === CutterModeId.BREACH
+              ? 0.85
+              : 0.48,
+      });
+
+      // 3. Position Dual-Layer 3D G.B.E. Beam & Mach Penetration Rings
       _vecB.set(res.beamEndPoint[0], res.beamEndPoint[1], res.beamEndPoint[2]);
       const beamLen = _vecA.distanceTo(_vecB);
       if (beamLen > 0.2) {
         _vecMid.addVectors(_vecA, _vecB).multiplyScalar(0.5);
-        beamMesh.position.copy(_vecMid);
-        const radiusScale =
+        beamBaseRadius =
           snap.cutterMode === CutterModeId.BREACH
-            ? 2.1
+            ? 1.65
             : snap.cutterMode === CutterModeId.LANCE
-              ? 1.65
-              : 1.0;
-        beamMesh.scale.set(radiusScale, beamLen, radiusScale);
-        _vecB.sub(_vecA).normalize();
-        _quat.setFromUnitVectors(_upAxis, _vecB);
+              ? 1.45
+              : 0.95;
+        beamLengthCached = beamLen;
+        beamMaxDuration =
+          snap.cutterMode === CutterModeId.LANCE
+            ? 0.17
+            : snap.cutterMode === CutterModeId.BREACH
+              ? 0.14
+              : 0.1;
+        beamTimer = beamMaxDuration;
+
+        _vecDir.subVectors(_vecB, _vecA).normalize();
+        _quat.setFromUnitVectors(_upAxis, _vecDir);
+
+        beamMesh.position.copy(_vecMid);
+        beamMesh.scale.set(beamBaseRadius, beamLen, beamBaseRadius);
         beamMesh.quaternion.copy(_quat);
         beamMesh.visible = true;
-        beamTimer = 0.11;
+
+        beamSheathMesh.position.copy(_vecMid);
+        beamSheathMesh.scale.set(beamBaseRadius, beamLen, beamBaseRadius);
+        beamSheathMesh.quaternion.copy(_quat);
+        beamSheathMesh.visible = true;
+
+        // Gravitational Lance spawns coaxial Mach-cone penetration rings at safe mid/far range (>= 7.5m)
+        if (snap.cutterMode === CutterModeId.LANCE && beamLen >= 9.0) {
+          const ringSteps = Math.min(3, Math.floor(beamLen / 9.0));
+          for (let r = 1; r <= ringSteps; r++) {
+            const distAlong = r * 8.0;
+            if (distAlong > beamLen * 0.9) break;
+            spawnShockRing(
+              _vecA.x + _vecDir.x * distAlong,
+              _vecA.y + _vecDir.y * distAlong,
+              _vecA.z + _vecDir.z * distAlong,
+              _vecDir.x,
+              _vecDir.y,
+              _vecDir.z,
+              0.18,
+              1.25 + r * 0.22,
+              0.19,
+              false,
+            );
+          }
+        }
       }
 
+      // Position dynamic PointLight flash at impact point (or 2.5m ahead of muzzle in open chasm)
+      const lightDist = Math.min(beamLen > 0.3 ? beamLen * 0.92 : 2.5, 22.0);
+      combatFlashLight.position.set(
+        _vecA.x + dx * lightDist,
+        _vecA.y + dy * lightDist,
+        _vecA.z + dz * lightDist,
+      );
+      flashLightMaxIntensity =
+        snap.cutterMode === CutterModeId.LANCE
+          ? 56
+          : snap.cutterMode === CutterModeId.BREACH
+            ? 48
+            : 28;
+      combatFlashLight.intensity = flashLightMaxIntensity;
+      flashLightTimer = 0.085;
+
+      // 4. Concrete Masonry Destruction Spall, Ricochet Sparks & Blast Shockwave
       if (res.hit && res.carvedCount > 0) {
-        spawnVoxelDebris(res.debrisCenters);
+        spawnVoxelDebris(res.debrisCenters, -dx * 2.5, 1.5, -dz * 2.5);
+        const [ix, iy, iz] = res.impactPoint;
+        const [nx, ny, nz] = wallProbe.hit ? wallProbe.normal : [-dx, -dy, -dz];
+        spawnDirectionalSparks(
+          ix,
+          iy,
+          iz,
+          nx,
+          ny,
+          nz,
+          snap.cutterMode === CutterModeId.PRECISION ? 12 : 22,
+          7.0,
+          18.5,
+          0.85,
+          1.1,
+          false,
+        );
+        spawnShockRing(
+          ix + nx * 0.15,
+          iy + ny * 0.15,
+          iz + nz * 0.15,
+          nx,
+          ny,
+          nz,
+          0.25,
+          snap.cutterMode === CutterModeId.BREACH
+            ? 2.4
+            : snap.cutterMode === CutterModeId.LANCE
+              ? 1.75
+              : 1.15,
+          snap.cutterMode === CutterModeId.BREACH ? 0.22 : 0.15,
+          false,
+        );
+
         cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + (res.carvedCount > 4 ? 0.42 : 0.22));
-        hitstopTimer = Math.max(hitstopTimer, res.carvedCount > 8 ? 0.032 : 0.016);
+        hitstopTimer = Math.max(hitstopTimer, res.carvedCount > 8 ? 0.034 : 0.018);
         // Rebuild dirty chunks immediately so hole opens this frame
         const dirty = megastructureStore.consumeDirtyChunks();
         for (let i = 0; i < dirty.length; i++) {
@@ -724,10 +1127,22 @@ export function MegastructureCanvas() {
         if (e.code === 'Space') jumpJustPressed = true;
         if (e.code === 'KeyF') performVoxelCutAction();
         if (e.code === 'KeyQ' || e.code === 'KeyE') toggleOrFireGrapple();
-        if (e.code === 'KeyR') megastructureStore.cycleCutterMode(1);
-        if (e.code === 'Digit1') megastructureStore.setCutterMode(CutterModeId.PRECISION);
-        if (e.code === 'Digit2') megastructureStore.setCutterMode(CutterModeId.BREACH);
-        if (e.code === 'Digit3') megastructureStore.setCutterMode(CutterModeId.LANCE);
+        if (e.code === 'KeyR') {
+          const next = megastructureStore.cycleCutterMode(1);
+          audioEngine.playModeSwitch(next);
+        }
+        if (e.code === 'Digit1') {
+          megastructureStore.setCutterMode(CutterModeId.PRECISION);
+          audioEngine.playModeSwitch(CutterModeId.PRECISION);
+        }
+        if (e.code === 'Digit2') {
+          megastructureStore.setCutterMode(CutterModeId.BREACH);
+          audioEngine.playModeSwitch(CutterModeId.BREACH);
+        }
+        if (e.code === 'Digit3') {
+          megastructureStore.setCutterMode(CutterModeId.LANCE);
+          audioEngine.playModeSwitch(CutterModeId.LANCE);
+        }
         if (e.code === 'KeyC') megastructureStore.cycleCrtPalette();
         if (e.code === 'KeyM') {
           const muted = megastructureStore.toggleAudioMuted();
@@ -814,7 +1229,8 @@ export function MegastructureCanvas() {
       const snap = megastructureStore.getSnapshot();
       if (snap.phase !== GamePhase.PLAYING) return;
       if (Math.abs(e.deltaY) > 4) {
-        megastructureStore.cycleCutterMode(e.deltaY > 0 ? 1 : -1);
+        const next = megastructureStore.cycleCutterMode(e.deltaY > 0 ? 1 : -1);
+        audioEngine.playModeSwitch(next);
       }
     };
 
@@ -852,8 +1268,25 @@ export function MegastructureCanvas() {
     let lastAppliedPalette = megastructureStore.getSnapshot().crtPalette;
     let lastSens = initialSnap.mouseSensitivity;
     let lastSmooth = initialSnap.mouseSmoothing;
+
+    function syncCombatVfxPalette(paletteId: CrtPaletteId): void {
+      const spec = CRT_PALETTES[paletteId];
+      viewmodel.applyPalette(paletteId);
+      beamSheathMat.color.setRGB(spec.tintRgb[0], spec.tintRgb[1], spec.tintRgb[2]);
+      sparkMat.color.setRGB(
+        Math.min(1, spec.tintRgb[0] * 1.08),
+        Math.min(1, spec.tintRgb[1] * 1.08),
+        Math.min(1, spec.tintRgb[2] * 1.08),
+      );
+      combatFlashLight.color.setRGB(spec.tintRgb[0], spec.tintRgb[1], spec.tintRgb[2]);
+      for (let i = 0; i < shockRingPool.length; i++) {
+        shockRingPool[i].mat.color.setRGB(spec.tintRgb[0], spec.tintRgb[1], spec.tintRgb[2]);
+      }
+    }
+
     applyPaletteToMaterialUniforms(voxelUniforms, lastAppliedPalette);
     ghostSpriteSystem.applyPalette(lastAppliedPalette);
+    syncCombatVfxPalette(lastAppliedPalette);
     if (crtPass) updateCrtPassPalette(crtPass, lastAppliedPalette);
 
     const unsubscribeStore = megastructureStore.subscribe(() => {
@@ -862,6 +1295,7 @@ export function MegastructureCanvas() {
         lastAppliedPalette = snap.crtPalette;
         applyPaletteToMaterialUniforms(voxelUniforms, snap.crtPalette);
         ghostSpriteSystem.applyPalette(snap.crtPalette);
+        syncCombatVfxPalette(snap.crtPalette);
         if (crtPass) updateCrtPassPalette(crtPass, snap.crtPalette);
       }
       if (snap.mouseSensitivity !== lastSens || snap.mouseSmoothing !== lastSmooth) {
@@ -899,7 +1333,6 @@ export function MegastructureCanvas() {
     let lastTime = performance.now();
     let elapsedTotal = 0;
     let hudSyncAccumulator = 0.1;
-    let smoothedDrumAngle = 0;
 
     function afterDraw(cb: () => void): void {
       if (disposed) return;
@@ -970,9 +1403,18 @@ export function MegastructureCanvas() {
           mouseLook.addKeyboardTurn(keyYawDelta, keyPitchDelta);
         }
 
+        const prevYaw = player.yaw;
+        const prevPitch = player.pitch;
         const lookAngles = mouseLook.step(wallDt);
         player.yaw = lookAngles.yaw;
         player.pitch = lookAngles.pitch;
+        const frameYawDelta = player.yaw - prevYaw;
+        const framePitchDelta = player.pitch - prevPitch;
+
+        const moveForward =
+          (keysHeld.has('KeyW') ? 1 : 0) - (keysHeld.has('KeyS') ? 1 : 0);
+        const moveRight =
+          (keysHeld.has('KeyD') ? 1 : 0) - (keysHeld.has('KeyA') ? 1 : 0);
 
         // Continuous Hold-to-Fire support for LMB / F during Vampire Survivors swarms!
         if ((primaryMouseHeld || keysHeld.has('KeyF')) && player.cutterCooldown <= 0) {
@@ -984,11 +1426,6 @@ export function MegastructureCanvas() {
         if (hitstopTimer > 0) {
           hitstopTimer = Math.max(0, hitstopTimer - wallDt);
         } else {
-          const moveForward =
-            (keysHeld.has('KeyW') ? 1 : 0) - (keysHeld.has('KeyS') ? 1 : 0);
-          const moveRight =
-            (keysHeld.has('KeyD') ? 1 : 0) - (keysHeld.has('KeyA') ? 1 : 0);
-
           let remDt = wallDt;
           while (remDt > 1e-5) {
             const stepDt = Math.min(remDt, 0.05);
@@ -1023,8 +1460,9 @@ export function MegastructureCanvas() {
               player.vx += combatEvents.knockbackX;
               player.vy = Math.max(player.vy, combatEvents.knockbackY);
               player.vz += combatEvents.knockbackZ;
-              cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + 0.58);
-              hitstopTimer = Math.max(hitstopTimer, 0.036);
+              cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + 0.62);
+              crtImpactPulse = 1.0;
+              hitstopTimer = Math.max(hitstopTimer, 0.042);
               audioEngine.playPlayerHurt();
             }
             if (combatEvents.telegraphTriggered) {
@@ -1034,7 +1472,8 @@ export function MegastructureCanvas() {
               audioEngine.playSoulPickup(combatEvents.leveledUp);
             }
             if (combatEvents.autoWardTriggered) {
-              audioEngine.playGhostHit(combatEvents.autoWardKills > 0);
+              audioEngine.playGhostHit(combatEvents.autoWardKills > 0, false);
+              crtImpactPulse = Math.max(crtImpactPulse, 0.38);
             }
             if (combatEvents.triggerGameOver) {
               triggeredGameOver = true;
@@ -1064,7 +1503,22 @@ export function MegastructureCanvas() {
         keyLight.target.position.set(player.x, player.y, player.z);
         keyLight.target.updateMatrixWorld();
 
-        // Sync camera transform with distance-synced gait bob + smooth harmonic recoil (zero white-noise yaw twitch)
+        // Step 2nd-Order Spring Weapon Kinematics & Articulated Sub-Assemblies
+        stepWeaponKinematics(weaponKin, {
+          dt,
+          mode: snap.cutterMode,
+          cooldownRemaining: player.cutterCooldown,
+          cooldownTotal: currentShotCooldownMax,
+          lookYawDelta: frameYawDelta,
+          lookPitchDelta: framePitchDelta,
+          moveRight,
+          moveForward,
+          playerVy: player.vy,
+          grounded: player.grounded,
+          grappleActive: player.grappleActive,
+        });
+
+        // Sync camera transform with distance-synced gait bob + recoverable weapon punch + trauma shake
         const [ex, ey, ez] = getPlayerEyePosition(player);
         const horizSpeed = Math.hypot(player.vx, player.vz);
         const totalSpeed = Math.hypot(player.vx, player.vy, player.vz);
@@ -1072,35 +1526,43 @@ export function MegastructureCanvas() {
         const bobY = Math.sin(player.walkDistance * 2.3) * 0.045 * bobWeight;
         const bobX = Math.cos(player.walkDistance * 1.15) * 0.025 * bobWeight;
 
-        cameraShakeTrauma = Math.max(0, cameraShakeTrauma - dt * 3.2);
+        cameraShakeTrauma = Math.max(0, cameraShakeTrauma - dt * 3.1);
         const shakeEnv = cameraShakeTrauma * cameraShakeTrauma;
-        const recoilPitch = Math.sin(elapsedTotal * 36.0) * shakeEnv * 0.008;
-        const recoilRoll = Math.cos(elapsedTotal * 29.0) * shakeEnv * 0.005;
+        const recoilPitch =
+          Math.sin(elapsedTotal * 38.0) * shakeEnv * 0.011 + weaponKin.cameraKickPitch;
+        const recoilRoll = Math.cos(elapsedTotal * 31.0) * shakeEnv * 0.0075;
 
         camera.position.set(ex + bobX, ey + bobY, ez);
         camera.rotation.set(player.pitch + recoilPitch, player.yaw, recoilRoll, 'YXZ');
 
-        // Dynamic FOV widening during high-speed grapple flight
-        const targetFov = 76 + Math.min(11, Math.max(0, totalSpeed - 9) * 0.55);
-        if (Math.abs(camera.fov - targetFov) > 0.05) {
-          camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 8, dt);
+        // Dynamic FOV widening during high-speed grapple flight + crisp shot FOV punch
+        const grappleFov = Math.min(11, Math.max(0, totalSpeed - 9) * 0.55);
+        const targetFov = 76 + grappleFov + weaponKin.cameraFovPunch;
+        if (Math.abs(camera.fov - targetFov) > 0.04) {
+          camera.fov = THREE.MathUtils.damp(camera.fov, targetFov, 14, dt);
           camera.updateProjectionMatrix();
         }
 
-        // Animate 8-part Viewmodel Emitter (recoil damping, rotary bore drum, grapple winch spin)
-        cutterRecoil = THREE.MathUtils.damp(cutterRecoil, 0, 16, dt);
-        const targetDrumAngle = (snap.cutterMode * Math.PI * 2) / 3;
-        smoothedDrumAngle = THREE.MathUtils.damp(smoothedDrumAngle, targetDrumAngle, 14, dt);
-        viewmodel.rotaryDrum.rotation.z = smoothedDrumAngle;
+        // Apply 6-DOF spring recoil, inertial sway, gait bob & sub-assembly articulation to G.B.E. Viewmodel
         if (player.grappleActive) {
-          viewmodel.winchSpool.rotation.x -= dt * 24;
+          viewmodel.winchSpool.rotation.x -= dt * 26;
         }
         viewmodel.root.position.set(
-          0.28 + bobX * 0.35,
-          -0.25 - Math.abs(bobY) * 0.35 - cutterRecoil * 0.12,
-          -0.12 + cutterRecoil,
+          0.26 + bobX * 0.36 + weaponKin.offsetX + weaponKin.swayYawLag * 0.45,
+          -0.20 -
+            Math.abs(bobY) * 0.36 +
+            weaponKin.offsetY +
+            weaponKin.verticalInertiaY +
+            weaponKin.swayPitchLag * 0.38,
+          -0.44 + weaponKin.offsetZ,
         );
-        viewmodel.root.rotation.x = cutterRecoil * 0.65;
+        viewmodel.root.rotation.set(
+          0.035 + weaponKin.rotPitch + weaponKin.swayPitchLag * 0.7,
+          0.085 + weaponKin.rotYaw + weaponKin.swayYawLag * 0.85,
+          -0.025 + weaponKin.rotRoll + weaponKin.strafeRollTarget,
+          'YXZ',
+        );
+        viewmodel.updateArticulation(weaponKin, elapsedTotal);
 
         // Update 3D Grapple Claw & Tether Cable
         if (player.grappleActive) {
@@ -1195,6 +1657,11 @@ export function MegastructureCanvas() {
             playerGhostHp: Math.round(survivor.playerGhostHp),
             hurtFlashAlpha: Math.round(survivor.hurtFlashAlpha * 100) / 100,
             hitMarkerActive: survivor.hitMarkerTimer > 0,
+            hitMarkerKind: survivor.hitMarkerKind,
+            weaponChargeRatio: Math.round(weaponKin.chargeRatio * 20) / 20,
+            weaponRecoilBloom:
+              Math.round(Math.min(1, weaponKin.offsetZ * 7.5 + weaponKin.cameraFovPunch * 0.15) * 20) /
+              20,
             wave: survivor.wave,
             survivalTimeSec: Math.floor(survivor.survivalTimeSec),
             ghostsBanished: survivor.ghostsBanished,
@@ -1233,11 +1700,98 @@ export function MegastructureCanvas() {
         ghostSpriteSystem.syncFromState(survivor, camera, elapsedTotal);
       }
 
-      // Fade 3D Voxel Cutter Beam Flash
+      // Decay CRT Post-Process Impact Aberration Pulse
+      if (crtImpactPulse > 0) {
+        crtImpactPulse = Math.max(0, crtImpactPulse - dt * 6.5);
+        if (crtPass) {
+          crtPass.uniforms.uImpactPulse.value = crtImpactPulse;
+        }
+      }
+
+      // Decay Dynamic Combat Impact & Muzzle PointLight Flash
+      if (flashLightTimer > 0) {
+        flashLightTimer = Math.max(0, flashLightTimer - dt);
+        const ft = flashLightTimer / 0.085;
+        combatFlashLight.intensity = flashLightMaxIntensity * ft * ft;
+      } else if (combatFlashLight.intensity > 0) {
+        combatFlashLight.intensity = 0;
+      }
+
+      // Animate Dual-Core 3D Gravitational Beam (Core Pinches Inward while Shock Sheath Expands!)
       if (beamTimer > 0) {
         beamTimer = Math.max(0, beamTimer - dt);
-        beamMat.opacity = (beamTimer / 0.11) * 0.92;
-        if (beamTimer === 0) beamMesh.visible = false;
+        const norm = beamTimer / Math.max(0.01, beamMaxDuration);
+        const corePinch = beamBaseRadius * (0.28 + norm * 0.92);
+        const sheathExpand = beamBaseRadius * (0.95 + (1 - norm) * 0.95);
+        beamMesh.scale.set(corePinch, beamLengthCached, corePinch);
+        beamSheathMesh.scale.set(sheathExpand, beamLengthCached, sheathExpand);
+        beamMat.opacity = Math.min(1, norm * 1.35);
+        beamSheathMat.opacity = norm * norm * 0.42;
+        if (beamTimer === 0) {
+          beamMesh.visible = false;
+          beamSheathMesh.visible = false;
+        }
+      }
+
+      // Step Zero-GC Pooled 3D Expanding Impact & Banishment Shockwave Rings
+      for (let i = 0; i < SHOCK_RING_POOL_CAPACITY; i++) {
+        const ring = shockRingPool[i];
+        if (!ring.active) continue;
+        ring.life -= dt;
+        if (ring.life <= 0) {
+          ring.active = false;
+          ring.mesh.visible = false;
+          continue;
+        }
+        const progress = 1 - ring.life / ring.maxLife;
+        // Fast ease-out shockwave expansion
+        const eased = 1 - (1 - progress) * (1 - progress);
+        const curRadius = ring.startRadius + (ring.endRadius - ring.startRadius) * eased;
+        ring.mesh.scale.setScalar(curRadius);
+        if (ring.billboardToCamera) {
+          ring.mesh.quaternion.copy(camera.quaternion);
+        }
+        ring.mat.opacity = (1 - progress) * 0.88;
+      }
+
+      // Step Zero-GC Pooled Directional Velocity-Aligned Spark & Ectoplasm Streaks
+      let anySparksUpdated = false;
+      for (let i = 0; i < SPARK_POOL_CAPACITY; i++) {
+        const sp = sparkPool[i];
+        if (!sp.active) continue;
+        anySparksUpdated = true;
+        sp.life -= dt;
+        if (sp.life <= 0) {
+          sp.active = false;
+          _dummy.scale.set(0, 0, 0);
+          _dummy.updateMatrix();
+          sparkInstanced.setMatrixAt(i, _dummy.matrix);
+          continue;
+        }
+        const damp = Math.exp(-sp.drag * dt);
+        sp.vx *= damp;
+        sp.vz *= damp;
+        sp.vy = sp.vy * damp - sp.gravity * dt;
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.z += sp.vz * dt;
+
+        const speed = Math.hypot(sp.vx, sp.vy, sp.vz) || 0.01;
+        _vecDir.set(sp.vx / speed, sp.vy / speed, sp.vz / speed);
+        _quat.setFromUnitVectors(_fwdAxis, _vecDir);
+
+        const lifeFade = Math.min(1, (sp.life / sp.maxLife) * 1.5);
+        const stretch = sp.length * Math.min(2.4, 0.45 + speed * 0.085) * lifeFade;
+        const thick = sp.thickness * lifeFade;
+
+        _dummy.position.set(sp.x, sp.y, sp.z);
+        _dummy.quaternion.copy(_quat);
+        _dummy.scale.set(thick, thick, stretch);
+        _dummy.updateMatrix();
+        sparkInstanced.setMatrixAt(i, _dummy.matrix);
+      }
+      if (anySparksUpdated) {
+        sparkInstanced.instanceMatrix.needsUpdate = true;
       }
 
       // Step Zero-GC Pooled Voxel Debris Particles
@@ -1329,10 +1883,19 @@ export function MegastructureCanvas() {
       }
       chunkMeshes.clear();
 
+      viewmodel.dispose();
       tetherGeo.dispose();
       tetherMat.dispose();
       beamGeo.dispose();
       beamMat.dispose();
+      beamSheathGeo.dispose();
+      beamSheathMat.dispose();
+      shockRingGeo.dispose();
+      for (let i = 0; i < shockRingPool.length; i++) {
+        shockRingPool[i].mat.dispose();
+      }
+      sparkGeo.dispose();
+      sparkMat.dispose();
       debrisGeo.dispose();
       debrisMat.dispose();
       dustGeo.dispose();

@@ -505,11 +505,19 @@ export function createDoomGhostSpriteSystem(): DoomGhostSpriteSystem {
     side: THREE.DoubleSide,
   });
 
-  // 2. Pre-allocate Zero-GC Ghost Billboard Pool (with attached world-space mini HP bar!)
+  const hpBarGhostMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.48,
+    side: THREE.DoubleSide,
+  });
+
+  // 2. Pre-allocate Zero-GC Ghost Billboard Pool (with attached world-space mini HP + trailing damage bar!)
   interface GhostSlotVisual {
     group: THREE.Group;
     spriteMesh: THREE.Mesh;
     hpBg: THREE.Mesh;
+    hpGhost: THREE.Mesh;
     hpFill: THREE.Mesh;
   }
 
@@ -528,13 +536,18 @@ export function createDoomGhostSpriteSystem(): DoomGhostSpriteSystem {
     hpBg.frustumCulled = false;
     group.add(hpBg);
 
+    const hpGhost = new THREE.Mesh(sharedQuadGeo, hpBarGhostMat);
+    hpGhost.visible = false;
+    hpGhost.frustumCulled = false;
+    group.add(hpGhost);
+
     const hpFill = new THREE.Mesh(sharedQuadGeo, hpBarFillMat);
     hpFill.visible = false;
     hpFill.frustumCulled = false;
     group.add(hpFill);
 
     root.add(group);
-    ghostPool.push({group, spriteMesh, hpBg, hpFill});
+    ghostPool.push({group, spriteMesh, hpBg, hpGhost, hpFill});
   }
 
   // 3. Pre-allocate Zero-GC Spectral Orb Projectile Pool
@@ -646,36 +659,63 @@ export function createDoomGhostSpriteSystem(): DoomGhostSpriteSystem {
 
       slot.spriteMesh.material = spriteMaterials[g.archetype][frameIdx];
 
-      // Scale & KO Dissolve Stretch (spectral elongation when banished!)
+      // Scale, Directional Hit Squash-and-Stretch Flinch & Dramatic KO Rift Collapse!
       let scaleW = spec.spriteScale[0];
       let scaleH = spec.spriteScale[1];
+      let spriteRoll = g.staggerRoll;
+
       if (g.dying) {
         const t = 1 - Math.max(0, g.deathTimer / 0.34);
-        scaleW *= Math.max(0.08, 1 - t * 0.88);
-        scaleH *= 1 + t * 0.65;
-      } else if (g.attackPhase === GhostAttackPhase.WINDUP) {
-        const pulse = 1 + Math.sin(elapsedSec * 28) * 0.07;
-        scaleW *= pulse;
-        scaleH *= pulse;
+        if (t < 0.22) {
+          // Initial violent shock expansion pop on lethal blow!
+          const pop = t / 0.22;
+          scaleW *= 1 + pop * 0.36;
+          scaleH *= 1 + pop * 0.24;
+        } else {
+          // Rapid horizontal rift collapse & vertical ectoplasmic elongation
+          const collapse = (t - 0.22) / 0.78;
+          scaleW *= Math.max(0.05, 1.36 * (1 - collapse * 0.94));
+          scaleH *= 1.24 + collapse * 0.75;
+        }
+        spriteRoll += t * 0.38 * g.strafeSign;
+      } else {
+        if (g.hitRecoilPunch > 0.005) {
+          // Tactile impact squash-and-stretch deformation on hit
+          const p = g.hitRecoilPunch;
+          scaleW *= 1 + p * 0.28;
+          scaleH *= 1 - p * 0.17;
+        }
+        if (g.attackPhase === GhostAttackPhase.WINDUP) {
+          const pulse = 1 + Math.sin(elapsedSec * 28) * 0.07;
+          scaleW *= pulse;
+          scaleH *= pulse;
+        }
       }
       slot.spriteMesh.scale.set(scaleW, scaleH, 1);
+      slot.spriteMesh.rotation.z = spriteRoll;
 
-      // Diegetic Overhead Mini-HP Bar when ghost is damaged (and alive)
+      // Diegetic Overhead Mini-HP Bar + Trailing Damage Chunk when ghost is damaged (and alive)
       if (!g.dying && g.hp < g.maxHp && g.hp > 0) {
         const ratio = Math.max(0.04, Math.min(1, g.hp / g.maxHp));
-        const barW = scaleW * 0.62;
-        const barH = 0.13;
-        const barY = scaleH * 0.54 + 0.18;
+        const ghostRatio = Math.max(ratio, Math.min(1, g.ghostHp / g.maxHp));
+        const barW = spec.spriteScale[0] * 0.64;
+        const barH = 0.14;
+        const barY = spec.spriteScale[1] * 0.55 + 0.2;
 
         slot.hpBg.visible = true;
         slot.hpBg.position.set(0, barY, 0.01);
-        slot.hpBg.scale.set(barW + 0.06, barH + 0.05, 1);
+        slot.hpBg.scale.set(barW + 0.07, barH + 0.06, 1);
+
+        slot.hpGhost.visible = ghostRatio > ratio + 0.01;
+        slot.hpGhost.position.set(-barW * 0.5 * (1 - ghostRatio), barY, 0.015);
+        slot.hpGhost.scale.set(barW * ghostRatio, barH, 1);
 
         slot.hpFill.visible = true;
         slot.hpFill.position.set(-barW * 0.5 * (1 - ratio), barY, 0.02);
         slot.hpFill.scale.set(barW * ratio, barH, 1);
       } else {
         slot.hpBg.visible = false;
+        slot.hpGhost.visible = false;
         slot.hpFill.visible = false;
       }
     }
@@ -731,6 +771,7 @@ export function createDoomGhostSpriteSystem(): DoomGhostSpriteSystem {
     wardRingGeo.dispose();
     wardRingMat.dispose();
     hpBarBgMat.dispose();
+    hpBarGhostMat.dispose();
     hpBarFillMat.dispose();
     orbTex.dispose();
     orbMat.dispose();

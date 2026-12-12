@@ -336,3 +336,100 @@ test('Cutter weapon modes, ray intercept, Soul Shard healing/level-up, player HP
   }
   assert.equal(gameOverTriggered, true);
 });
+
+test('Counter-interrupt critical hits reward sniping telegraphing ghosts with 1.35x damage, flinch & trailing HP bar', async () => {
+  const {
+    createInitialWeaponKinematics,
+    stepWeaponKinematics,
+    triggerWeaponFireImpulse,
+  } = await import('../physics/weaponKinematics');
+
+  const store = new MegastructureStore();
+  const state = createInitialSurvivorState(8080);
+  state.spawnTimer = 999;
+  state.autoWardTimer = 999;
+  const [px, py, pz] = PLAYER_CONFIG.SPAWN_POS;
+  const eyeY = py + PLAYER_CONFIG.EYE_HEIGHT;
+
+  // Spawn Void Archon (155 HP) in WINDUP telegraph phase directly ahead
+  const archon = spawnGhost(state, px, py, pz, GhostArchetypeId.ARCHON, store, [
+    px,
+    eyeY,
+    pz - 12,
+  ]);
+  archon.attackPhase = GhostAttackPhase.WINDUP;
+  archon.attackTimer = 0.5;
+
+  // Fire Precision shot (36 base dmg -> 49 counter-crit dmg!)
+  const critRes = applyCutterShotToGhosts(
+    state,
+    px,
+    eyeY,
+    pz,
+    0,
+    0,
+    -1,
+    40,
+    CutterModeId.PRECISION,
+  );
+  assert.equal(critRes.hitCount, 1);
+  assert.equal(critRes.critCount, 1, 'Sniping WINDUP ghost must register counter-interrupt crit');
+  assert.equal(archon.attackPhase, GhostAttackPhase.RECOVERY, 'Counter-crit must interrupt WINDUP');
+  assert.equal(archon.hp, archon.maxHp - Math.round(36 * 1.35));
+  assert.equal(state.hitMarkerKind, 'crit');
+  assert.ok(archon.hitRecoilPunch > 0.5, 'Hit ghost must receive squash-and-stretch flinch punch');
+  assert.ok(archon.ghostHp > archon.hp, 'Trailing enemy HP bar must hold pre-hit HP briefly');
+
+  // Step simulation -> trailing ghostHp drains toward actual hp and flinch settles
+  for (let i = 0; i < 25; i++) {
+    stepSurvivorSimulation(state, px, py, pz, 0, 0, 0.04, store);
+  }
+  assert.equal(archon.ghostHp, archon.hp, 'Trailing enemy damage chunk must converge cleanly to live HP');
+  assert.equal(archon.hitRecoilPunch, 0);
+
+  // Verify 2nd-order spring weapon kinematics & mode-reactive mechanical articulation
+  const kin = createInitialWeaponKinematics();
+  triggerWeaponFireImpulse(kin, CutterModeId.BREACH, 1);
+  assert.ok(kin.breechSlideZ > 0.05, 'Breach discharge must slam breech bolt carrier rearward');
+  assert.ok(kin.railDynamicSpread > 0, 'Lorentz discharge must push twin accelerator rails apart');
+  assert.ok(kin.muzzleFlashTimer > 0, 'Muzzle blast crown timer must activate');
+  assert.ok(kin.cameraFovPunch > 2.0, 'Breach shot must impart recoverable FOV punch');
+
+  // Step 0.6s in BREACH (wide rail jaws) then LANCE (extended rail configuration)
+  for (let i = 0; i < 20; i++) {
+    stepWeaponKinematics(kin, {
+      dt: 0.03,
+      mode: CutterModeId.BREACH,
+      cooldownRemaining: Math.max(0, 0.24 - i * 0.03),
+      cooldownTotal: 0.24,
+      lookYawDelta: 0,
+      lookPitchDelta: 0,
+      moveRight: 0,
+      moveForward: 0,
+      playerVy: 0,
+      grounded: true,
+      grappleActive: false,
+    });
+  }
+  assert.ok(kin.modeRailSpread > 0.012, 'Breach mode must spread twin accelerator rails into wide jaw stance');
+  assert.ok(Math.abs(kin.offsetZ) < 0.01, '2nd-order spring recoil must settle cleanly back to neutral');
+  assert.equal(kin.chargeRatio, 1, 'Capacitor charge ratio must return to 1.0 after cooldown');
+
+  for (let i = 0; i < 15; i++) {
+    stepWeaponKinematics(kin, {
+      dt: 0.03,
+      mode: CutterModeId.LANCE,
+      cooldownRemaining: 0,
+      cooldownTotal: 0.36,
+      lookYawDelta: 0,
+      lookPitchDelta: 0,
+      moveRight: 0,
+      moveForward: 0,
+      playerVy: 0,
+      grounded: true,
+      grappleActive: false,
+    });
+  }
+  assert.ok(kin.modeRailExtend < -0.035, 'Lance mode must extend twin accelerator rails forward');
+});
+

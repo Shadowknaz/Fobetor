@@ -14,6 +14,7 @@ const MonochromeCrtShader = {
     uTime: {value: 0},
     uTint: {value: new THREE.Vector3(0.91, 0.94, 0.98)},
     uScanlineStrength: {value: 0.22},
+    uImpactPulse: {value: 0.0},
   },
   vertexShader: `
     varying vec2 vUv;
@@ -28,6 +29,7 @@ const MonochromeCrtShader = {
     uniform float uTime;
     uniform vec3 uTint;
     uniform float uScanlineStrength;
+    uniform float uImpactPulse;
     varying vec2 vUv;
 
     // 4x4 Bayer matrix approximation for crisp retro-futurist shadow dithering
@@ -49,14 +51,15 @@ const MonochromeCrtShader = {
         return;
       }
 
-      // Micro phosphor separation near screen edges
+      // Micro phosphor separation near screen edges + dynamic combat shock pulse
       float edgeDist = length(centered);
-      float shift = 0.0009 * edgeDist * edgeDist;
+      float shift = (0.0009 + uImpactPulse * 0.0042) * edgeDist * edgeDist;
       float r = texture2D(tDiffuse, uv + vec2(shift, 0.0)).r;
       float g = texture2D(tDiffuse, uv).g;
       float b = texture2D(tDiffuse, uv - vec2(shift, 0.0)).b;
 
       float lum = dot(vec3(r, g, b), vec3(0.299, 0.587, 0.114));
+      lum *= 1.0 + uImpactPulse * 0.14;
 
       // Horizontal CRT scanlines
       vec2 fragCoord = uv * uResolution;

@@ -276,58 +276,107 @@ export function MinimalHud() {
         </button>
       </div>
 
-      {/* 3. Exact Center Gaze Crosshair, Combat Hit-Confirm & Grapple Range Telemetry */}
+      {/* 3. Exact Center Gaze Crosshair, Dynamic Recoil Bloom, Charge Arc & Hit/Crit/Kill Confirm */}
       <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center pointer-events-none">
-        <svg viewBox="0 0 48 48" className="w-10 h-10 overflow-visible">
-          {/* Core pinpoint */}
-          <rect x="23" y="23" width="2" height="2" fill="currentColor" />
+        {(() => {
+          const bloom = Math.round(state.weaponRecoilBloom * 5.5 * 10) / 10;
+          const charge = Math.max(0, Math.min(1, state.weaponChargeRatio));
+          const ringCirc = 2 * Math.PI * 12;
+          return (
+            <svg viewBox="0 0 56 56" className="w-12 h-12 overflow-visible">
+              {/* Core pinpoint */}
+              <rect x="27" y="27" width="2" height="2" fill="currentColor" />
 
-          {/* Dynamic Cutter Bore Frame matched to 1x1 / 3x3 / BEAM */}
-          {state.cutterMode === CutterModeId.PRECISION && (
-            <g stroke="currentColor" strokeWidth="1.2" opacity="0.8">
-              <line x1="24" y1="14" x2="24" y2="19" />
-              <line x1="24" y1="29" x2="24" y2="34" />
-              <line x1="14" y1="24" x2="19" y2="24" />
-              <line x1="29" y1="24" x2="34" y2="24" />
-            </g>
-          )}
-          {state.cutterMode === CutterModeId.BREACH && (
-            <g stroke="currentColor" strokeWidth="1.3" fill="none" opacity="0.85">
-              <path d="M13 18 V13 H18" />
-              <path d="M35 18 V13 H30" />
-              <path d="M13 30 V35 H18" />
-              <path d="M35 30 V35 H30" />
-            </g>
-          )}
-          {state.cutterMode === CutterModeId.LANCE && (
-            <g stroke="currentColor" strokeWidth="1.3" fill="none" opacity="0.9">
-              <circle cx="24" cy="24" r="9" strokeDasharray="4 3" />
-              <line x1="8" y1="24" x2="15" y2="24" />
-              <line x1="33" y1="24" x2="40" y2="24" />
-            </g>
-          )}
+              {/* Gaze-routed Capacitor Recharge Arc around center bore (visible while recharging) */}
+              {charge < 0.99 && (
+                <circle
+                  cx="28"
+                  cy="28"
+                  r="12"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  strokeDasharray={ringCirc.toFixed(2)}
+                  strokeDashoffset={((1 - charge) * ringCirc).toFixed(2)}
+                  transform="rotate(-90 28 28)"
+                  opacity="0.55"
+                />
+              )}
 
-          {/* Crisp Diagonal Hit-Confirm Ticks when damaging flying ghosts */}
-          {state.hitMarkerActive && (
-            <g stroke="#ffffff" strokeWidth="2.0">
-              <line x1="14" y1="14" x2="19" y2="19" />
-              <line x1="34" y1="14" x2="29" y2="19" />
-              <line x1="14" y1="34" x2="19" y2="29" />
-              <line x1="34" y1="34" x2="29" y2="29" />
-            </g>
-          )}
+              {/* Dynamic Cutter Bore Frame matched to 1x1 / 3x3 / BEAM with live recoil bloom */}
+              {state.cutterMode === CutterModeId.PRECISION && (
+                <g stroke="currentColor" strokeWidth="1.3" opacity="0.85">
+                  <line x1="28" y1={17 - bloom} x2="28" y2={22.5 - bloom * 0.6} />
+                  <line x1="28" y1={33.5 + bloom * 0.6} x2="28" y2={39 + bloom} />
+                  <line x1={17 - bloom} y1="28" x2={22.5 - bloom * 0.6} y2="28" />
+                  <line x1={33.5 + bloom * 0.6} y1="28" x2={39 + bloom} y2="28" />
+                </g>
+              )}
+              {state.cutterMode === CutterModeId.BREACH && (
+                <g stroke="currentColor" strokeWidth="1.4" fill="none" opacity="0.88">
+                  <path d={`M${16 - bloom} ${21 - bloom * 0.4} V${16 - bloom} H${21 - bloom * 0.4}`} />
+                  <path d={`M${40 + bloom} ${21 - bloom * 0.4} V${16 - bloom} H${35 + bloom * 0.4}`} />
+                  <path d={`M${16 - bloom} ${35 + bloom * 0.4} V${40 + bloom} H${21 - bloom * 0.4}`} />
+                  <path d={`M${40 + bloom} ${35 + bloom * 0.4} V${40 + bloom} H${35 + bloom * 0.4}`} />
+                </g>
+              )}
+              {state.cutterMode === CutterModeId.LANCE && (
+                <g stroke="currentColor" strokeWidth="1.35" fill="none" opacity="0.92">
+                  <circle cx="28" cy="28" r={9.5 + bloom * 0.55} strokeDasharray="4 3" />
+                  <line x1={10 - bloom} y1="28" x2={17.5 - bloom * 0.5} y2="28" />
+                  <line x1={38.5 + bloom * 0.5} y1="28" x2={46 + bloom} y2="28" />
+                  <line x1="28" y1={13 - bloom * 0.7} x2="28" y2={17 - bloom * 0.4} />
+                  <line x1="28" y1={39 + bloom * 0.4} x2="28" y2={43 + bloom * 0.7} />
+                </g>
+              )}
 
-          {/* Outer Grapple Anchor Range Diamond when surface is within 96m */}
-          {(state.grappleTargetValid || state.grappleActive) && (
-            <polygon
-              points="24,6 42,24 24,42 6,24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={state.grappleActive ? '1.8' : '0.9'}
-              opacity={state.grappleActive ? '1' : '0.45'}
-            />
-          )}
-        </svg>
+              {/* Differentiated Combat Hit / Counter-Crit / Lethal Kill Confirmations */}
+              {state.hitMarkerActive && state.hitMarkerKind === 'hit' && (
+                <g stroke="#ffffff" strokeWidth="2.0" data-testid="hud-hitmarker-hit">
+                  <line x1="17" y1="17" x2="22.5" y2="22.5" />
+                  <line x1="39" y1="17" x2="33.5" y2="22.5" />
+                  <line x1="17" y1="39" x2="22.5" y2="33.5" />
+                  <line x1="39" y1="39" x2="33.5" y2="33.5" />
+                </g>
+              )}
+
+              {state.hitMarkerActive && state.hitMarkerKind === 'crit' && (
+                <g stroke="#ffffff" fill="none" data-testid="hud-hitmarker-crit">
+                  <g strokeWidth="2.3">
+                    <line x1="14.5" y1="14.5" x2="22" y2="22" />
+                    <line x1="41.5" y1="14.5" x2="34" y2="22" />
+                    <line x1="14.5" y1="41.5" x2="22" y2="34" />
+                    <line x1="41.5" y1="41.5" x2="34" y2="34" />
+                  </g>
+                  <rect x="23" y="23" width="10" height="10" strokeWidth="1.2" opacity="0.9" />
+                </g>
+              )}
+
+              {state.hitMarkerActive && state.hitMarkerKind === 'kill' && (
+                <g stroke="#ffffff" fill="none" data-testid="hud-hitmarker-kill">
+                  <g strokeWidth="2.6">
+                    <line x1="13" y1="13" x2="21.5" y2="21.5" />
+                    <line x1="43" y1="13" x2="34.5" y2="21.5" />
+                    <line x1="13" y1="43" x2="21.5" y2="34.5" />
+                    <line x1="43" y1="43" x2="34.5" y2="34.5" />
+                  </g>
+                  <polygon points="28,15 41,28 28,41 15,28" strokeWidth="1.4" opacity="0.92" />
+                </g>
+              )}
+
+              {/* Outer Grapple Anchor Range Diamond when surface is within 96m */}
+              {(state.grappleTargetValid || state.grappleActive) && (
+                <polygon
+                  points="28,7 49,28 28,49 7,28"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={state.grappleActive ? '1.8' : '0.9'}
+                  opacity={state.grappleActive ? '1' : '0.45'}
+                />
+              )}
+            </svg>
+          );
+        })()}
 
         {/* Subtle Grapple Distance Readout routed directly below center gaze */}
         {(state.grappleActive || state.grappleTargetValid) && state.grappleDistanceMeters > 0 && (
@@ -378,6 +427,7 @@ export function MinimalHud() {
                   onClick={(e) => {
                     e.currentTarget.blur();
                     megastructureStore.setCutterMode(spec.id);
+                    audioEngine.playModeSwitch(spec.id);
                   }}
                   className="px-2.5 py-1 font-mono-tech text-[11px] transition-opacity cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5"
                   style={{
