@@ -101,6 +101,82 @@ export class MegastructureAudioEngine {
     osc.stop(now + 0.1);
   }
 
+  playGhostHit(killed: boolean): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    const pitchJitter = 0.92 + Math.random() * 0.16;
+    osc.type = killed ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime((killed ? 520 : 380) * pitchJitter, now);
+    osc.frequency.exponentialRampToValueAtTime(
+      (killed ? 110 : 210) * pitchJitter,
+      now + (killed ? 0.22 : 0.08),
+    );
+
+    gain.gain.setValueAtTime(killed ? 0.28 : 0.15, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + (killed ? 0.24 : 0.09));
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + (killed ? 0.25 : 0.1));
+  }
+
+  playGhostTelegraph(isBanshee: boolean): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = isBanshee ? 'sawtooth' : 'sine';
+    osc.frequency.setValueAtTime(isBanshee ? 290 : 190, now);
+    osc.frequency.exponentialRampToValueAtTime(isBanshee ? 760 : 410, now + 0.28);
+
+    gain.gain.setValueAtTime(0.09, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.31);
+  }
+
+  playPlayerHurt(): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(115, now);
+    osc.frequency.exponentialRampToValueAtTime(38, now + 0.22);
+
+    gain.gain.setValueAtTime(0.4, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.26);
+  }
+
+  playSoulPickup(leveledUp: boolean): void {
+    if (this.muted || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(leveledUp ? 440 : 587, now);
+    osc.frequency.exponentialRampToValueAtTime(leveledUp ? 880 : 784, now + (leveledUp ? 0.22 : 0.09));
+
+    gain.gain.setValueAtTime(leveledUp ? 0.24 : 0.12, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + (leveledUp ? 0.25 : 0.11));
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + (leveledUp ? 0.26 : 0.12));
+  }
+
   dispose(): void {
     if (this.ctx) {
       void this.ctx.close();

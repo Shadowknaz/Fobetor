@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {GameOverModal} from './components/GameOverModal';
 import {MegastructureCanvas} from './components/MegastructureCanvas';
 import {MinimalHud} from './components/MinimalHud';
 import {PauseModal} from './components/PauseModal';
@@ -28,6 +29,7 @@ export default function App() {
       <TitleOverlay />
       <MinimalHud />
       <PauseModal />
+      <GameOverModal />
     </div>
   );
 }

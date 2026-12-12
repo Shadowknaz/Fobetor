@@ -34,10 +34,9 @@ export function PauseModal() {
     focusAndLockCanvas();
   };
 
-  const handleResetStructure = (e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleRestartRun = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
-    megastructureStore.resetWorldEdits();
-    megastructureStore.triggerPositionReset();
+    megastructureStore.triggerRestartRun();
     megastructureStore.setPhase(GamePhase.PLAYING);
     focusAndLockCanvas();
   };
@@ -67,19 +66,29 @@ export function PauseModal() {
       >
         <div className="flex items-baseline justify-between border-b pb-4" style={{borderColor: 'rgba(230,235,242,0.14)'}}>
           <h2 id="pause-modal-title" className="font-display text-3xl font-bold tracking-wider uppercase">
-            Traversal Suspended
+            Run Suspended
           </h2>
-          <span className="font-mono-tech text-xs opacity-60">STRATUM {state.stratumY}</span>
+          <span className="font-mono-tech text-xs opacity-60">
+            HP {state.playerHp}/{state.playerMaxHp} · LVL {state.survivorLevel}
+          </span>
         </div>
 
-        {/* 3 Tabular Integer Mastery / Traversal Stat Tiles */}
+        {/* 3 Tabular Integer Survival & Traversal Stat Tiles */}
         <div className="grid grid-cols-3 gap-4 py-0.5">
           <div className="flex flex-col">
             <span className="font-mono-tech text-[10px] tracking-widest opacity-60 uppercase">
-              Vertical Span
+              Swarm Wave
             </span>
             <span className="font-display text-3xl font-bold font-mono-tech mt-1">
-              {verticalSpan}m
+              W{state.wave}
+            </span>
+          </div>
+          <div className="flex flex-col">
+            <span className="font-mono-tech text-[10px] tracking-widest opacity-60 uppercase">
+              Banished
+            </span>
+            <span className="font-display text-3xl font-bold font-mono-tech mt-1">
+              {state.ghostsBanished}
             </span>
           </div>
           <div className="flex flex-col">
@@ -87,15 +96,7 @@ export function PauseModal() {
               Voxels Cut
             </span>
             <span className="font-display text-3xl font-bold font-mono-tech mt-1">
-              {state.carvedVoxels}
-            </span>
-          </div>
-          <div className="flex flex-col">
-            <span className="font-mono-tech text-[10px] tracking-widest opacity-60 uppercase">
-              Nodes Synced
-            </span>
-            <span className="font-display text-3xl font-bold font-mono-tech mt-1">
-              {state.syncedBeacons}
+              {state.carvedVoxels} ({verticalSpan}m)
             </span>
           </div>
         </div>
@@ -151,15 +152,15 @@ export function PauseModal() {
             <span>WASD · Shift · Space</span>
           </div>
           <div className="flex justify-between">
-            <span>Voxel Cutter (Walls &amp; Slabs)</span>
-            <span>LMB / F</span>
+            <span>Fire Cutter &amp; Banish Ghosts</span>
+            <span>LMB / F (Hold)</span>
           </div>
           <div className="flex justify-between">
             <span>Kinetic Grapple Hook</span>
             <span>RMB / Q</span>
           </div>
           <div className="flex justify-between">
-            <span>Switch Bore Aperture</span>
+            <span>Weapon Mode (Beam / AoE / Lance)</span>
             <span>1 · 2 · 3 / Wheel / R</span>
           </div>
         </div>
@@ -175,7 +176,7 @@ export function PauseModal() {
               color: '#07080a',
             }}
           >
-            Resume Exploration
+            Resume Run
           </button>
 
           <div className="grid grid-cols-2 gap-2.5">
@@ -189,11 +190,11 @@ export function PauseModal() {
             </button>
             <button
               type="button"
-              onClick={handleResetStructure}
+              onClick={handleRestartRun}
               className="py-2.5 px-3 border font-mono-tech text-xs tracking-wide opacity-80 hover:opacity-100 cursor-pointer whitespace-nowrap"
               style={{borderColor: 'rgba(230,235,242,0.24)'}}
             >
-              Restore Voxels
+              Restart Run
             </button>
           </div>
 

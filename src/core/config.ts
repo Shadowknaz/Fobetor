@@ -18,12 +18,20 @@ export enum GamePhase {
   TITLE = 'title',
   PLAYING = 'playing',
   PAUSED = 'paused',
+  GAMEOVER = 'gameover',
 }
 
 export enum CutterModeId {
   PRECISION = 0,
   BREACH = 1,
   LANCE = 2,
+}
+
+export enum GhostArchetypeId {
+  WRAITH = 0, // Angular encirclement stalker
+  PHANTOM = 1, // Blind-spot spiral flanker & orbiter
+  BANSHEE = 2, // Screaming telegraph lunge charger
+  ARCHON = 3, // Elevated kiter & spectral orb caster
 }
 
 export enum CrtPaletteId {
@@ -40,6 +48,29 @@ export interface CutterModeSpec {
   readonly maxRangeMeters: number;
   readonly beamDepthVoxels: number;
   readonly cooldownSec: number;
+  readonly combatDamage: number;
+  readonly combatHitRadius: number;
+  readonly knockbackImpulse: number;
+  readonly piercesTargets: boolean;
+  readonly splashRadiusMeters: number;
+}
+
+export interface GhostArchetypeSpec {
+  readonly id: GhostArchetypeId;
+  readonly name: string;
+  readonly maxHp: number;
+  readonly flySpeed: number;
+  readonly radius: number;
+  readonly spriteScale: readonly [number, number]; // width, height in meters
+  readonly preferredDistMin: number;
+  readonly preferredDistMax: number;
+  readonly hoverHeightOffset: number; // preferred Y offset relative to player eye/chest
+  readonly attackDamage: number;
+  readonly windupSec: number;
+  readonly attackActiveSec: number;
+  readonly recoverySec: number;
+  readonly xpValue: number;
+  readonly unlockWave: number;
 }
 
 export interface CrtPaletteSpec {
@@ -65,6 +96,8 @@ export const PLAYER_CONFIG = {
   HALF_WIDTH: 0.42, // meters (0.84m wide AABB fits easily through 2m single-voxel cuts!)
   HEIGHT: 1.72, // meters (fits through 1-voxel 2.0m horizontal cut!)
   EYE_HEIGHT: 1.52, // meters from feet
+  INITIAL_MAX_HP: 100,
+  HURT_INVULN_SEC: 0.52,
   WALK_SPEED: 8.6, // m/s
   SPRINT_SPEED: 13.2, // m/s
   AIR_ACCEL: 24.0, // m/s^2
@@ -100,6 +133,11 @@ export const CUTTER_MODES: readonly CutterModeSpec[] = [
     maxRangeMeters: 72.0,
     beamDepthVoxels: 2,
     cooldownSec: 0.14,
+    combatDamage: 36,
+    combatHitRadius: 1.15,
+    knockbackImpulse: 9.5,
+    piercesTargets: false,
+    splashRadiusMeters: 0,
   },
   {
     id: CutterModeId.BREACH,
@@ -108,7 +146,12 @@ export const CUTTER_MODES: readonly CutterModeSpec[] = [
     radiusVoxels: 1.8, // Blasts 3x3 hole right through thick floor/ceiling slabs
     maxRangeMeters: 68.0,
     beamDepthVoxels: 3,
-    cooldownSec: 0.22,
+    cooldownSec: 0.24,
+    combatDamage: 52,
+    combatHitRadius: 1.85,
+    knockbackImpulse: 16.0,
+    piercesTargets: false,
+    splashRadiusMeters: 5.2,
   },
   {
     id: CutterModeId.LANCE,
@@ -117,9 +160,108 @@ export const CUTTER_MODES: readonly CutterModeSpec[] = [
     radiusVoxels: 1.35, // Slices a deep linear tunnel straight through multiple walls
     maxRangeMeters: 104.0,
     beamDepthVoxels: 12,
-    cooldownSec: 0.34,
+    cooldownSec: 0.36,
+    combatDamage: 95,
+    combatHitRadius: 1.55,
+    knockbackImpulse: 19.0,
+    piercesTargets: true,
+    splashRadiusMeters: 0,
   },
 ] as const;
+
+export const GHOST_ARCHETYPES: Record<GhostArchetypeId, GhostArchetypeSpec> = {
+  [GhostArchetypeId.WRAITH]: {
+    id: GhostArchetypeId.WRAITH,
+    name: 'Shroud Wraith',
+    maxHp: 60,
+    flySpeed: 6.4,
+    radius: 0.85,
+    spriteScale: [2.1, 2.5],
+    preferredDistMin: 1.9,
+    preferredDistMax: 5.5,
+    hoverHeightOffset: 0.35,
+    attackDamage: 12,
+    windupSec: 0.45,
+    attackActiveSec: 0.22,
+    recoverySec: 0.85,
+    xpValue: 15,
+    unlockWave: 1,
+  },
+  [GhostArchetypeId.PHANTOM]: {
+    id: GhostArchetypeId.PHANTOM,
+    name: 'Flank Phantom',
+    maxHp: 48,
+    flySpeed: 8.6,
+    radius: 0.8,
+    spriteScale: [2.0, 2.3],
+    preferredDistMin: 3.2,
+    preferredDistMax: 10.5,
+    hoverHeightOffset: 1.45,
+    attackDamage: 11,
+    windupSec: 0.4,
+    attackActiveSec: 0.24,
+    recoverySec: 0.9,
+    xpValue: 20,
+    unlockWave: 1,
+  },
+  [GhostArchetypeId.BANSHEE]: {
+    id: GhostArchetypeId.BANSHEE,
+    name: 'Shriek Banshee',
+    maxHp: 78,
+    flySpeed: 7.4,
+    radius: 0.92,
+    spriteScale: [2.35, 2.75],
+    preferredDistMin: 7.5,
+    preferredDistMax: 14.5,
+    hoverHeightOffset: 1.9,
+    attackDamage: 18,
+    windupSec: 0.58,
+    attackActiveSec: 0.48,
+    recoverySec: 1.15,
+    xpValue: 30,
+    unlockWave: 1,
+  },
+  [GhostArchetypeId.ARCHON]: {
+    id: GhostArchetypeId.ARCHON,
+    name: 'Void Archon',
+    maxHp: 155,
+    flySpeed: 5.2,
+    radius: 1.2,
+    spriteScale: [3.1, 3.6],
+    preferredDistMin: 12.5,
+    preferredDistMax: 20.0,
+    hoverHeightOffset: 3.6,
+    attackDamage: 16,
+    windupSec: 0.68,
+    attackActiveSec: 0.2,
+    recoverySec: 1.65,
+    xpValue: 55,
+    unlockWave: 2,
+  },
+} as const;
+
+export const SURVIVOR_CONFIG = {
+  WAVE_DURATION_SEC: 24.0,
+  BASE_MAX_GHOSTS: 10,
+  MAX_GHOSTS_CAP: 48,
+  GHOSTS_PER_WAVE: 4,
+  BASE_SPAWN_INTERVAL_SEC: 1.35,
+  MIN_SPAWN_INTERVAL_SEC: 0.34,
+  SPAWN_RADIUS_MIN: 18.0,
+  SPAWN_RADIUS_MAX: 34.0,
+  RELOCATE_DISTANCE: 58.0,
+  SEPARATION_RADIUS: 3.8,
+  HARD_SEPARATION_RADIUS: 1.85,
+  SURROUND_SECTORS: 12,
+  MAX_CONCURRENT_ATTACK_TOKENS: 4,
+  SOUL_MAGNET_RADIUS: 9.5,
+  SOUL_PICKUP_RADIUS: 1.65,
+  SOUL_HEAL_AMOUNT: 7,
+  BASE_XP_TO_LEVEL: 60,
+  AUTO_WARD_INTERVAL_SEC: 3.6,
+  AUTO_WARD_RADIUS: 8.5,
+  AUTO_WARD_BASE_DAMAGE: 28,
+} as const;
 
 export const CRT_PALETTES: Record<CrtPaletteId, CrtPaletteSpec> = {
   [CrtPaletteId.PHOSPHOR_WHITE]: {

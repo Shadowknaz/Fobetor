@@ -37,11 +37,19 @@ import {
   createMegastructureVoxelMaterial,
 } from '../render/materials';
 import {
+  applyCutterShotToGhosts,
+  createInitialSurvivorState,
+  rayHitsGhostBeforeWall,
+  seedOpeningEncounter,
+  stepSurvivorSimulation,
+} from '../game/ghosts';
+import {
   createGrappleAnchorClaw,
   createSurveyBeaconMonolith,
   createViewmodelEmitter,
   SurveyBeaconVisual,
 } from '../render/models';
+import {createDoomGhostSpriteSystem} from '../render/ghostSprites';
 import {getBeaconInMacroCell, isVoxelSolid} from '../world/generator';
 import {buildChunkMeshData, createThreeGeometryFromBuffers} from '../world/mesher';
 
@@ -191,6 +199,10 @@ export function MegastructureCanvas() {
     // 3D Grapple Anchor Claw & Taut Tether Cable
     const grappleClaw = createGrappleAnchorClaw();
     scene.add(grappleClaw);
+
+    // DOOM-Style 2D Billboarding Ghost Sprites, Projectiles, Soul Shards & Resonance Ward Ring
+    const ghostSpriteSystem = createDoomGhostSpriteSystem();
+    scene.add(ghostSpriteSystem.root);
 
     const tetherGeo = new THREE.CylinderGeometry(0.032, 0.032, 1.0, 6, 1, true);
     const tetherMat = new THREE.MeshBasicMaterial({color: 0xf2f6fc});
@@ -467,7 +479,9 @@ export function MegastructureCanvas() {
       renderer.compile(scene, camera);
     }
 
-    // Register reset handler in SSOT store
+    // Register reset & full run restart handlers in SSOT store
+    let survivor = createInitialSurvivorState();
+    seedOpeningEncounter(survivor, player.x, player.y, player.z, megastructureStore);
     let minAlt = Math.round(player.y);
     let maxAlt = Math.round(player.y);
 
@@ -478,10 +492,36 @@ export function MegastructureCanvas() {
       updateChunkStreaming(player.x, player.y, player.z, true);
     });
 
+    megastructureStore.registerRestartRunHandler(() => {
+      const freshPlayer = createInitialPlayerState();
+      Object.assign(player, freshPlayer);
+      survivor = createInitialSurvivorState(Math.floor(performance.now()) || 733109);
+      seedOpeningEncounter(survivor, player.x, player.y, player.z, megastructureStore);
+      minAlt = Math.round(player.y);
+      maxAlt = Math.round(player.y);
+      mouseLook.resetAngles(player.yaw, player.pitch);
+      updateChunkStreaming(player.x, player.y, player.z, true);
+      megastructureStore.updateHud({
+        playerHp: survivor.playerHp,
+        playerMaxHp: survivor.playerMaxHp,
+        playerGhostHp: survivor.playerGhostHp,
+        hurtFlashAlpha: 0,
+        hitMarkerActive: false,
+        wave: 1,
+        survivalTimeSec: 0,
+        ghostsBanished: 0,
+        activeGhostsCount: survivor.ghosts.length,
+        survivorLevel: 1,
+        xpProgressRatio: 0,
+        finalRun: null,
+      });
+    });
+
     // =========================================================================
     // UNIFIED INPUT HUB (Keyboard + Raw PointerLock + Stabilized Drag Fallback)
     // =========================================================================
     const keysHeld = new Set<string>();
+    let primaryMouseHeld = false;
     let jumpJustPressed = false;
     let cutterRecoil = 0;
     let hitstopTimer = 0;
@@ -489,6 +529,7 @@ export function MegastructureCanvas() {
 
     function clearInputs(): void {
       keysHeld.clear();
+      primaryMouseHeld = false;
       jumpJustPressed = false;
       mouseLook.endDrag();
     }
@@ -501,19 +542,91 @@ export function MegastructureCanvas() {
     function performVoxelCutAction(): void {
       syncPlayerAimFromController();
       const snap = megastructureStore.getSnapshot();
-      if (snap.phase !== GamePhase.PLAYING) return;
+      if (snap.phase !== GamePhase.PLAYING || survivor.isDefeated) return;
       if (player.cutterCooldown > 0) return;
 
       const modeSpec = CUTTER_MODES[snap.cutterMode];
-      player.cutterCooldown = modeSpec.cooldownSec;
+      // Survivor levels slightly accelerate fire cadence
+      const cadenceBoost = Math.max(0.68, 1 - (survivor.survivorLevel - 1) * 0.04);
+      player.cutterCooldown = modeSpec.cooldownSec * cadenceBoost;
 
       const [ex, ey, ez] = getPlayerEyePosition(player);
       const [dx, dy, dz] = getAimDirection(player.yaw, player.pitch);
-      const res = executeVoxelCut(ex, ey, ez, dx, dy, dz, snap.cutterMode, megastructureStore);
 
-      // Visual & physical feedback (recoil, beam flash, pooled rubble burst, subtle hitstop)
+      // Check whether a flying ghost intercepts a non-piercing Precision shot before any concrete wall
+      const wallProbe = raycastVoxels(ex, ey, ez, dx, dy, dz, modeSpec.maxRangeMeters, megastructureStore);
+      const maxWallDist = wallProbe.hit ? wallProbe.distance : modeSpec.maxRangeMeters;
+      const ghostInterceptDist =
+        snap.cutterMode === CutterModeId.PRECISION
+          ? rayHitsGhostBeforeWall(
+              survivor,
+              ex,
+              ey,
+              ez,
+              dx,
+              dy,
+              dz,
+              maxWallDist,
+              modeSpec.combatHitRadius,
+            )
+          : null;
+
+      // Only carve concrete if Precision didn't stop directly on an airborne ghost in front of the wall
+      const res =
+        ghostInterceptDist !== null
+          ? {
+              hit: false,
+              carvedCount: 0,
+              impactPoint: [
+                ex + dx * ghostInterceptDist,
+                ey + dy * ghostInterceptDist,
+                ez + dz * ghostInterceptDist,
+              ] as const,
+              beamEndPoint: [
+                ex + dx * ghostInterceptDist,
+                ey + dy * ghostInterceptDist,
+                ez + dz * ghostInterceptDist,
+              ] as const,
+              debrisCenters: [] as ReadonlyArray<readonly [number, number, number]>,
+            }
+          : executeVoxelCut(ex, ey, ez, dx, dy, dz, snap.cutterMode, megastructureStore);
+
+      const combatBeamLen =
+        snap.cutterMode === CutterModeId.LANCE
+          ? modeSpec.maxRangeMeters
+          : ghostInterceptDist !== null
+            ? ghostInterceptDist + 0.8
+            : wallProbe.hit
+              ? wallProbe.distance + 0.6
+              : modeSpec.maxRangeMeters;
+
+      const combatRes = applyCutterShotToGhosts(
+        survivor,
+        ex,
+        ey,
+        ez,
+        dx,
+        dy,
+        dz,
+        combatBeamLen,
+        snap.cutterMode,
+      );
+
+      // Visual & physical feedback (recoil, beam flash, pooled rubble/ectoplasm burst, hitstop)
       cutterRecoil = snap.cutterMode === CutterModeId.PRECISION ? 0.08 : 0.14;
       audioEngine.playCutterPulse(snap.cutterMode !== CutterModeId.PRECISION);
+
+      if (combatRes.hitCount > 0) {
+        audioEngine.playGhostHit(combatRes.killCount > 0);
+        spawnVoxelDebris(combatRes.hitPositions);
+        cameraShakeTrauma = Math.min(
+          1.0,
+          cameraShakeTrauma + (combatRes.killCount > 0 ? 0.34 : 0.16),
+        );
+        if (combatRes.killCount > 0) {
+          hitstopTimer = Math.max(hitstopTimer, 0.028);
+        }
+      }
 
       // Position 3D beam flash from emitter muzzle to impact/end point
       viewmodel.muzzleCore.getWorldPosition(_vecA);
@@ -539,7 +652,7 @@ export function MegastructureCanvas() {
       if (res.hit && res.carvedCount > 0) {
         spawnVoxelDebris(res.debrisCenters);
         cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + (res.carvedCount > 4 ? 0.42 : 0.22));
-        hitstopTimer = res.carvedCount > 8 ? 0.032 : 0.016;
+        hitstopTimer = Math.max(hitstopTimer, res.carvedCount > 8 ? 0.032 : 0.016);
         // Rebuild dirty chunks immediately so hole opens this frame
         const dirty = megastructureStore.consumeDirtyChunks();
         for (let i = 0; i < dirty.length; i++) {
@@ -550,7 +663,7 @@ export function MegastructureCanvas() {
 
     function toggleOrFireGrapple(): void {
       const snap = megastructureStore.getSnapshot();
-      if (snap.phase !== GamePhase.PLAYING) return;
+      if (snap.phase !== GamePhase.PLAYING || survivor.isDefeated) return;
       syncPlayerAimFromController();
       if (player.grappleActive) {
         releaseGrappleHook(player, false);
@@ -566,12 +679,24 @@ export function MegastructureCanvas() {
     const onKeyDown = (e: KeyboardEvent) => {
       const snap = megastructureStore.getSnapshot();
 
-      // Title screen Enter / Space handshake
+      // Title screen & Game Over Enter / Space handshake
       if (snap.phase === GamePhase.TITLE) {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
           (document.activeElement as HTMLElement | null)?.blur?.();
           clearInputs();
+          megastructureStore.setPhase(GamePhase.PLAYING);
+          renderer.domElement.focus();
+        }
+        return;
+      }
+
+      if (snap.phase === GamePhase.GAMEOVER) {
+        if (e.code === 'Enter' || e.code === 'Space') {
+          e.preventDefault();
+          (document.activeElement as HTMLElement | null)?.blur?.();
+          clearInputs();
+          megastructureStore.triggerRestartRun();
           megastructureStore.setPhase(GamePhase.PLAYING);
           renderer.domElement.focus();
         }
@@ -636,6 +761,7 @@ export function MegastructureCanvas() {
       }
 
       if (e.button === 0) {
+        primaryMouseHeld = true;
         performVoxelCutAction();
       } else if (e.button === 2) {
         e.preventDefault();
@@ -654,6 +780,7 @@ export function MegastructureCanvas() {
 
     const onPointerUp = (e: PointerEvent) => {
       if (e.button === 0) {
+        primaryMouseHeld = false;
         mouseLook.endDrag();
       }
     };
@@ -726,6 +853,7 @@ export function MegastructureCanvas() {
     let lastSens = initialSnap.mouseSensitivity;
     let lastSmooth = initialSnap.mouseSmoothing;
     applyPaletteToMaterialUniforms(voxelUniforms, lastAppliedPalette);
+    ghostSpriteSystem.applyPalette(lastAppliedPalette);
     if (crtPass) updateCrtPassPalette(crtPass, lastAppliedPalette);
 
     const unsubscribeStore = megastructureStore.subscribe(() => {
@@ -733,6 +861,7 @@ export function MegastructureCanvas() {
       if (snap.crtPalette !== lastAppliedPalette) {
         lastAppliedPalette = snap.crtPalette;
         applyPaletteToMaterialUniforms(voxelUniforms, snap.crtPalette);
+        ghostSpriteSystem.applyPalette(snap.crtPalette);
         if (crtPass) updateCrtPassPalette(crtPass, snap.crtPalette);
       }
       if (snap.mouseSensitivity !== lastSens || snap.mouseSmoothing !== lastSmooth) {
@@ -769,7 +898,7 @@ export function MegastructureCanvas() {
     let disposed = false;
     let lastTime = performance.now();
     let elapsedTotal = 0;
-    let hudSyncAccumulator = 0;
+    let hudSyncAccumulator = 0.1;
     let smoothedDrumAngle = 0;
 
     function afterDraw(cb: () => void): void {
@@ -823,9 +952,11 @@ export function MegastructureCanvas() {
         _vecA.set(Math.sin(t * 0.6) * 3.0, 4.5, -24.0);
         camera.lookAt(_vecA);
         viewmodel.root.visible = false;
+        ghostSpriteSystem.root.visible = false;
         updateChunkStreaming(0, 2, -6, false);
       } else if (snap.phase === GamePhase.PLAYING) {
         viewmodel.root.visible = true;
+        ghostSpriteSystem.root.visible = true;
 
         // Keyboard look support (Arrow keys) + frame-synced MouseLookController damping
         const keyTurnSpeed = 2.1;
@@ -843,7 +974,13 @@ export function MegastructureCanvas() {
         player.yaw = lookAngles.yaw;
         player.pitch = lookAngles.pitch;
 
-        // Advance simulation physics in <= 0.05s clamped steps across wallDt
+        // Continuous Hold-to-Fire support for LMB / F during Vampire Survivors swarms!
+        if ((primaryMouseHeld || keysHeld.has('KeyF')) && player.cutterCooldown <= 0) {
+          performVoxelCutAction();
+        }
+
+        // Advance simulation physics & flying ghost swarm AI in <= 0.05s clamped steps across wallDt
+        let triggeredGameOver = false;
         if (hitstopTimer > 0) {
           hitstopTimer = Math.max(0, hitstopTimer - wallDt);
         } else {
@@ -855,21 +992,68 @@ export function MegastructureCanvas() {
           let remDt = wallDt;
           while (remDt > 1e-5) {
             const stepDt = Math.min(remDt, 0.05);
-            stepPlayerKinematics(
-              player,
-              {
-                moveForward,
-                moveRight,
-                sprint: keysHeld.has('ShiftLeft') || keysHeld.has('ShiftRight'),
-                jumpJustPressed,
-                jumpHeld: keysHeld.has('Space'),
-              },
+            if (!survivor.isDefeated) {
+              stepPlayerKinematics(
+                player,
+                {
+                  moveForward,
+                  moveRight,
+                  sprint: keysHeld.has('ShiftLeft') || keysHeld.has('ShiftRight'),
+                  jumpJustPressed,
+                  jumpHeld: keysHeld.has('Space'),
+                },
+                stepDt,
+                megastructureStore,
+              );
+            }
+            jumpJustPressed = false;
+
+            const combatEvents = stepSurvivorSimulation(
+              survivor,
+              player.x,
+              player.y,
+              player.z,
+              player.yaw,
+              player.pitch,
               stepDt,
               megastructureStore,
             );
-            jumpJustPressed = false;
+
+            if (combatEvents.playerDamaged) {
+              player.vx += combatEvents.knockbackX;
+              player.vy = Math.max(player.vy, combatEvents.knockbackY);
+              player.vz += combatEvents.knockbackZ;
+              cameraShakeTrauma = Math.min(1.0, cameraShakeTrauma + 0.58);
+              hitstopTimer = Math.max(hitstopTimer, 0.036);
+              audioEngine.playPlayerHurt();
+            }
+            if (combatEvents.telegraphTriggered) {
+              audioEngine.playGhostTelegraph(combatEvents.telegraphIsBanshee);
+            }
+            if (combatEvents.soulsCollected > 0) {
+              audioEngine.playSoulPickup(combatEvents.leveledUp);
+            }
+            if (combatEvents.autoWardTriggered) {
+              audioEngine.playGhostHit(combatEvents.autoWardKills > 0);
+            }
+            if (combatEvents.triggerGameOver) {
+              triggeredGameOver = true;
+              break;
+            }
+
             remDt -= stepDt;
           }
+        }
+
+        if (triggeredGameOver) {
+          document.exitPointerLock?.();
+          clearInputs();
+          megastructureStore.recordGameOver({
+            survivalTimeSec: survivor.survivalTimeSec,
+            wave: survivor.wave,
+            ghostsBanished: survivor.ghostsBanished,
+            survivorLevel: survivor.survivorLevel,
+          });
         }
 
         // Stream infinite horizontal & vertical voxel chunks around player
@@ -980,7 +1164,7 @@ export function MegastructureCanvas() {
         }
 
         // Throttled <= 10Hz SSOT HUD Telemetry Sync (never triggers 60Hz React renders)
-        hudSyncAccumulator += dt;
+        hudSyncAccumulator += wallDt;
         if (hudSyncAccumulator >= 0.1) {
           hudSyncAccumulator = 0;
           const altInt = Math.round(player.y);
@@ -999,8 +1183,25 @@ export function MegastructureCanvas() {
             megastructureStore,
           );
 
+          let livingGhosts = 0;
+          for (let i = 0; i < survivor.ghosts.length; i++) {
+            if (!survivor.ghosts[i].dying) livingGhosts++;
+          }
+
           const stratumMeters = WORLD_CONFIG.STRATUM_HEIGHT_VOXELS * WORLD_CONFIG.VOXEL_SIZE;
           megastructureStore.updateHud({
+            playerHp: Math.round(survivor.playerHp),
+            playerMaxHp: Math.round(survivor.playerMaxHp),
+            playerGhostHp: Math.round(survivor.playerGhostHp),
+            hurtFlashAlpha: Math.round(survivor.hurtFlashAlpha * 100) / 100,
+            hitMarkerActive: survivor.hitMarkerTimer > 0,
+            wave: survivor.wave,
+            survivalTimeSec: Math.floor(survivor.survivalTimeSec),
+            ghostsBanished: survivor.ghostsBanished,
+            activeGhostsCount: livingGhosts,
+            survivorLevel: survivor.survivorLevel,
+            xpProgressRatio:
+              Math.round((survivor.xp / Math.max(1, survivor.xpToNextLevel)) * 100) / 100,
             stratumY: Math.floor(player.y / stratumMeters),
             altitudeMeters: altInt,
             sectorX: Math.floor(player.x / 32),
@@ -1025,6 +1226,11 @@ export function MegastructureCanvas() {
               : 0,
           });
         }
+      }
+
+      // Sync Doom 2D Billboarding Ghost Sprites to face camera every frame
+      if (snap.phase !== GamePhase.TITLE) {
+        ghostSpriteSystem.syncFromState(survivor, camera, elapsedTotal);
       }
 
       // Fade 3D Voxel Cutter Beam Flash
@@ -1131,6 +1337,7 @@ export function MegastructureCanvas() {
       debrisMat.dispose();
       dustGeo.dispose();
       dustMat.dispose();
+      ghostSpriteSystem.dispose();
       bumpTexture.dispose();
       voxelMaterial.dispose();
       envRT.dispose();

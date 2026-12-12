@@ -18,6 +18,7 @@ export function TitleOverlay() {
 
   const handleStart = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
+    megastructureStore.triggerRestartRun();
     megastructureStore.setPhase(GamePhase.PLAYING);
     const canvas = document.querySelector('canvas');
     canvas?.focus();
@@ -101,14 +102,14 @@ export function TitleOverlay() {
               letterSpacing="2.4"
               opacity="0.72"
             >
-              INFINITE VOXEL MEGASTRUCTURE
+              SPECTRAL SWARM · INFINITE MEGASTRUCTURE
             </text>
           </svg>
         </div>
 
         <p className="text-sm sm:text-base leading-relaxed opacity-75 max-w-md mb-8 text-balance">
-          Traverse endless monolithic strata, carve passages through reinforced concrete walls and
-          floor slabs, and grapple across bottomless vertical chasms.
+          Survive escalating waves of flanking spectral apparitions across endless monolithic
+          strata while carving concrete passages and grappling over bottomless chasms.
         </p>
 
         {/* Primary & Secondary Actions (<= 3 total actions, single row on desktop) */}
@@ -157,7 +158,7 @@ export function TitleOverlay() {
       {/* Single flat borderless inline control hint in bottom safe margin */}
       <div className="relative z-10 px-8 sm:px-14 md:px-20 pb-6">
         <p className="font-mono-tech text-xs opacity-65 tracking-wide">
-          WASD Move · Space Jump · LMB / F Cut Voxels · RMB / Q Grapple · 1-3 Bore Size · Esc Pause
+          WASD Move · Space Jump · LMB / F Fire &amp; Cut · RMB / Q Grapple · 1-3 Beam / AoE / Lance · Esc Pause
         </p>
       </div>
     </div>

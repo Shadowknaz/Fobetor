@@ -47,6 +47,15 @@ export function localVoxelIndex(lx: number, ly: number, lz: number): number {
   return lx + ly * s + lz * s * s;
 }
 
+export interface FinalRunSnapshot {
+  readonly survivalTimeSec: number;
+  readonly bestSurvivalSec: number;
+  readonly wave: number;
+  readonly ghostsBanished: number;
+  readonly survivorLevel: number;
+  readonly carvedVoxels: number;
+}
+
 export interface HudSnapshot {
   readonly phase: GamePhase;
   readonly cutterMode: CutterModeId;
@@ -56,6 +65,18 @@ export interface HudSnapshot {
   readonly pointerLocked: boolean;
   readonly mouseSensitivity: number; // 0.25 .. 2.5 multiplier
   readonly mouseSmoothing: boolean; // Frame-synced HID micro-smoothing vs Raw 1:1
+  readonly playerHp: number;
+  readonly playerMaxHp: number;
+  readonly playerGhostHp: number; // Trailing rally/damage ghost bar value
+  readonly hurtFlashAlpha: number; // 0..1 brief damage vignette cue
+  readonly hitMarkerActive: boolean; // Crosshair hit confirm
+  readonly wave: number;
+  readonly survivalTimeSec: number;
+  readonly ghostsBanished: number;
+  readonly activeGhostsCount: number;
+  readonly survivorLevel: number;
+  readonly xpProgressRatio: number; // 0..1 progress to next level
+  readonly finalRun: FinalRunSnapshot | null;
   readonly stratumY: number; // Current architectural deck index
   readonly altitudeMeters: number; // Exact Y meters rounded to integer
   readonly sectorX: number;
@@ -71,6 +92,31 @@ export interface HudSnapshot {
 }
 
 const MOUSE_PREFS_STORAGE_KEY = 'stratum_mouse_prefs_v1';
+const BEST_SURVIVAL_STORAGE_KEY = 'stratum_best_survival_v1';
+
+function loadBestSurvivalSec(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.localStorage.getItem(BEST_SURVIVAL_STORAGE_KEY);
+    const n = raw ? Number(raw) : 0;
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveBestSurvivalSec(sec: number): number {
+  const prev = loadBestSurvivalSec();
+  const best = Math.max(prev, Math.floor(sec));
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(BEST_SURVIVAL_STORAGE_KEY, String(best));
+    } catch {
+      // Ignore storage quota restrictions
+    }
+  }
+  return best;
+}
 
 function loadInitialMousePrefs(): {sensitivity: number; smoothing: boolean} {
   if (typeof window === 'undefined') {
@@ -118,6 +164,18 @@ const INITIAL_SNAPSHOT: HudSnapshot = {
   pointerLocked: false,
   mouseSensitivity: INITIAL_MOUSE_PREFS.sensitivity,
   mouseSmoothing: INITIAL_MOUSE_PREFS.smoothing,
+  playerHp: PLAYER_CONFIG.INITIAL_MAX_HP,
+  playerMaxHp: PLAYER_CONFIG.INITIAL_MAX_HP,
+  playerGhostHp: PLAYER_CONFIG.INITIAL_MAX_HP,
+  hurtFlashAlpha: 0,
+  hitMarkerActive: false,
+  wave: 1,
+  survivalTimeSec: 0,
+  ghostsBanished: 0,
+  activeGhostsCount: 0,
+  survivorLevel: 1,
+  xpProgressRatio: 0,
+  finalRun: null,
   stratumY: INITIAL_STRATUM,
   altitudeMeters: Math.round(PLAYER_CONFIG.SPAWN_POS[1]),
   sectorX: 0,
@@ -147,6 +205,7 @@ export class MegastructureStore {
 
   /** Command callbacks wired once by the 3D simulation engine */
   private resetPositionHandler: (() => void) | null = null;
+  private restartRunHandler: (() => void) | null = null;
 
   getSnapshot = (): HudSnapshot => this.snapshot;
 
@@ -181,6 +240,32 @@ export class MegastructureStore {
       document.body.dataset.state = phase;
     }
     this.updateHud({phase});
+  }
+
+  recordGameOver(stats: {
+    survivalTimeSec: number;
+    wave: number;
+    ghostsBanished: number;
+    survivorLevel: number;
+  }): void {
+    const roundedTime = Math.floor(stats.survivalTimeSec);
+    const best = saveBestSurvivalSec(roundedTime);
+    const finalRun: FinalRunSnapshot = {
+      survivalTimeSec: roundedTime,
+      bestSurvivalSec: best,
+      wave: stats.wave,
+      ghostsBanished: stats.ghostsBanished,
+      survivorLevel: stats.survivorLevel,
+      carvedVoxels: this.snapshot.carvedVoxels,
+    };
+    if (typeof document !== 'undefined') {
+      document.body.dataset.state = GamePhase.GAMEOVER;
+    }
+    this.updateHud({
+      phase: GamePhase.GAMEOVER,
+      playerHp: 0,
+      finalRun,
+    });
   }
 
   cycleCutterMode(direction: 1 | -1 = 1): CutterModeId {
@@ -231,8 +316,17 @@ export class MegastructureStore {
     this.resetPositionHandler = fn;
   }
 
+  registerRestartRunHandler(fn: () => void): void {
+    this.restartRunHandler = fn;
+  }
+
   triggerPositionReset(): void {
     this.resetPositionHandler?.();
+  }
+
+  triggerRestartRun(): void {
+    this.resetWorldEdits();
+    this.restartRunHandler?.();
   }
 
   /** Voxel Delta Ledger Operations */
